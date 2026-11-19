@@ -12,6 +12,7 @@ from matplotlib import colormaps
 from swiftsimio import SWIFTDataset
 
 from swiftvis.point_density import DENSITY_UNITS, NUMBER_DENSITY
+from swiftvis.spatial import PARTICLE_BLOCK_SIZE
 from swiftvis.viewer import ParticleView
 from tests.render_data import (
     draw_frame,
@@ -211,6 +212,50 @@ def test_point_counts_are_order_independent_and_clip_to_view(
     frame = draw_frame(views[0])
     assert not read_counts(density).any()
     assert not frame[..., :3].any()
+
+
+def test_point_blocks_preserve_dots_overlapping_the_viewport(
+    offscreen_view: Callable[..., ParticleView],
+) -> None:
+    """
+    Keep a dot with an offscreen centre and skip an entirely invisible block.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    """
+    positions = np.repeat(
+        [[64.75, 0.0, 0.0], [-500.0, 0.0, 0.0]], [1, PARTICLE_BLOCK_SIZE], axis=0
+    )
+    source = cast(
+        SWIFTDataset,
+        SimpleNamespace(
+            stars=SimpleNamespace(coordinates=physical_array(positions, "kpc"))
+        ),
+    )
+    view = offscreen_view(
+        source, particle_type="stars", point_size=4, color_limits=(1, 100)
+    )
+    view.camera.fov = 0
+    view.camera.width = view.camera.height = 96
+    view.camera.local.position = (0, 0, 10)
+    draw_frame(view)
+    density = view.point_densities["stars"]
+    np.testing.assert_array_equal(density.visible_blocks, [False, True])
+    counts = read_counts(density)
+    np.testing.assert_array_equal(
+        np.argwhere(counts), [[46, 127], [47, 127], [48, 127], [49, 127]]
+    )
+    assert counts.sum() == 4
+    np.testing.assert_array_equal(
+        np.asarray(getattr(source, "stars").coordinates), positions
+    )
+
+    view.camera.local.x = 1000
+    draw_frame(view)
+    assert not density.visible_blocks.any()
+    assert not read_counts(density).any()
 
 
 @pytest.mark.usefixtures("sph_device")

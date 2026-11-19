@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from logging import getLogger
+from math import sqrt
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 if TYPE_CHECKING:
@@ -22,6 +23,26 @@ from .ui_actions import ReadResult, ReadTask
 from .viewer import sph_fields
 
 ReadValue = TypeVar("ReadValue")
+VIEWER_INPUT_EVENTS = frozenset(
+    {
+        QtCore.QEvent.Type.KeyPress,
+        QtCore.QEvent.Type.KeyRelease,
+        QtCore.QEvent.Type.Shortcut,
+        QtCore.QEvent.Type.InputMethod,
+        QtCore.QEvent.Type.MouseButtonPress,
+        QtCore.QEvent.Type.MouseButtonRelease,
+        QtCore.QEvent.Type.MouseButtonDblClick,
+        QtCore.QEvent.Type.MouseMove,
+        QtCore.QEvent.Type.Wheel,
+        QtCore.QEvent.Type.TouchBegin,
+        QtCore.QEvent.Type.TouchUpdate,
+        QtCore.QEvent.Type.TouchEnd,
+        QtCore.QEvent.Type.TabletPress,
+        QtCore.QEvent.Type.TabletMove,
+        QtCore.QEvent.Type.TabletRelease,
+        QtCore.QEvent.Type.NativeGesture,
+    }
+)
 
 
 def paint_control(
@@ -1296,6 +1317,24 @@ class OverlayWindow(QtWidgets.QWidget):
         self.details_button.setAccessibleName("Cube controls and navigation help")
         self.details_button.setCheckable(True)
         left.addWidget(self.details_button)
+        self.debug_panel, diagnostics = self.create_panel("debug_overlay")
+        self.debug_panel.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
+        self.debug_readout = QtWidgets.QLabel()
+        self.debug_readout.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.debug_readout.setFont(
+            QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        )
+        diagnostics.addWidget(self.debug_readout)
+        self.debug_panel.hide()
+        self.debug_sample_start: float | None = None
+        self.debug_frame_count = 0
+        debug_shortcut = QtGui.QShortcut(QtGui.QKeySequence("F3"), self)
+        debug_shortcut.setAutoRepeat(False)
+        debug_shortcut.activated.connect(
+            lambda: self.show_debug_overlay(self.debug_panel.isHidden())
+        )
 
         self.details, detail = self.create_panel("selection_overlay")
         detail.addWidget(self.subtitle)
@@ -1306,7 +1345,8 @@ class OverlayWindow(QtWidgets.QWidget):
             "Click empty space to add · Click box to select\nDrag box to move · Alt-drag for depth\n"
             "Drag corners to resize · Delete active box\n"
             "Arrows to look · WASD to move\n"
-            "Space / Shift to rise / descend\nQ / E to roll · Scroll for speed"
+            "Space / Shift to rise / descend\nQ / E to roll · Scroll for speed\n"
+            "F3 to toggle rendering diagnostics"
         )
         detail.addWidget(help_label)
         self.details.hide()
@@ -1385,7 +1425,7 @@ class OverlayWindow(QtWidgets.QWidget):
         feedback.addWidget(self.progress)
         self.status.setMaximumWidth(420)
         self.feedback.hide()
-        self.canvas.installEventFilter(self)
+        self.application.installEventFilter(self)
         self.setStyleSheet("""
             QWidget { color: #e7edf3; font-size: 12px; }
             QFrame[overlay="true"] { background: rgba(12, 17, 25, 230);
@@ -1730,6 +1770,7 @@ class OverlayWindow(QtWidgets.QWidget):
             self.status.setText("Closing when the current download finishes…")
             event.ignore()
         else:
+            self.application.removeEventFilter(self)
             self.canvas.close()
             event.accept()
 
@@ -1780,6 +1821,75 @@ class OverlayWindow(QtWidgets.QWidget):
             self.refresh_cube()
             self.details.raise_()
         self.place_overlays()
+
+    def show_debug_overlay(self, visible: bool) -> None:
+        """
+        Toggle the diagnostics and reset the frame rate sample.
+
+        Parameters
+        ----------
+        visible : bool
+            Whether to show rendering diagnostics.
+        """
+        self.debug_sample_start = None
+        self.debug_frame_count = 0
+        self.debug_readout.clear()
+        self.debug_panel.setVisible(visible)
+        if visible:
+            self.debug_panel.raise_()
+            self.place_overlays()
+            self.canvas.request_draw()
+
+    def update_debug_overlay(self, frame_start: float) -> None:
+        """
+        Show the current projection and average frame cadence four times per second.
+
+        Parameters
+        ----------
+        frame_start : float
+            Monotonic draw start time in seconds, including previous presentation
+            and scheduling time in the interval between draws.
+        """
+        if self.debug_sample_start is None:
+            timing = "—"
+        else:
+            self.debug_frame_count += 1
+            elapsed = frame_start - self.debug_sample_start
+            if elapsed < 0.25:
+                return
+            fps = self.debug_frame_count / elapsed
+            timing = f"{fps:.1f} FPS  ({1000 / fps:.1f} ms)"
+        self.debug_sample_start = frame_start
+        self.debug_frame_count = 0
+
+        view = self.view
+        assert view is not None
+        radius = "—"
+        splats = view.splats
+        if splats is not None and splats.image.visible:
+            cutoff_squared = float(splats.cutoff[3])
+            radius = (
+                "Projected size"
+                if cutoff_squared < 0
+                else f"{sqrt(cutoff_squared):.4g} kpc"
+            )
+        submitted = total = 0
+        for projection in (*view.point_densities.values(), splats):
+            if projection is not None and projection.image.visible:
+                bounds = projection.block_bounds
+                submitted += sum(
+                    count for _, count in bounds.ranges(projection.visible_blocks)
+                )
+                total += bounds.count
+        width, height = view.renderer.physical_size
+        readout = (
+            f"Frame rate           {timing}\n"
+            f"SPH cull radius      {radius}\n"
+            f"Particles submitted  {submitted:,} / {total:,}\n"
+            f"Render resolution    {int(width)} × {int(height)} px"
+        )
+        if self.set_text(self.debug_readout, readout):
+            self.place_overlays()
 
     @staticmethod
     def set_text(control: QtWidgets.QLabel | QtWidgets.QLineEdit, text: str) -> bool:
@@ -2068,6 +2178,7 @@ class OverlayWindow(QtWidgets.QWidget):
                     panel.isHidden(),
                 )
         self.top_left.move(margin, margin)
+        self.debug_panel.move(w - self.debug_panel.width() - margin, margin)
         self.scope_pill.move((w - self.scope_pill.width()) // 2, margin)
         self.details.move(margin, self.top_left.geometry().bottom() + 8)
         self.mapping_panel.move(
@@ -2101,11 +2212,29 @@ class OverlayWindow(QtWidgets.QWidget):
         bool
             Update overlay state in response to observed qt events.
         """
-        if watched is self.canvas and event.type() in (
+        event_type = event.type()
+        if watched is self.canvas and event_type in (
             QtCore.QEvent.Type.Resize,
             QtCore.QEvent.Type.Show,
         ):
             self.place_overlays()
+        if event_type in (
+            QtCore.QEvent.Type.MouseMove,
+            QtCore.QEvent.Type.TabletMove,
+        ) and (
+            not isinstance(event, (QtGui.QMouseEvent, QtGui.QTabletEvent))
+            or not event.buttons()
+        ):
+            return super().eventFilter(watched, event)
+        if (
+            event_type in VIEWER_INPUT_EVENTS
+            and self.view is not None
+            and watched is not self.canvas
+            and isinstance(watched, QtWidgets.QWidget)
+            and watched.isEnabled()
+            and (watched is self or self.isAncestorOf(watched))
+        ):
+            self.view.accept_input()
         return super().eventFilter(watched, event)
 
     @property

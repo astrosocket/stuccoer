@@ -15,6 +15,8 @@ from contextlib import ExitStack
 from copy import copy
 from math import isfinite
 
+from swiftvis.sph_quality import DEFAULT_SPH_RAMP, SphRampSettings
+
 DEFAULT_SIMULATION = "L1_m9"
 FIDUCIAL_SIMULATIONS = ("L1_m8", "L1_m9", "L1_m10", "L2p8_m9")
 # Public run names from simulations/hydro.html in the FLAMINGO data release.
@@ -125,6 +127,38 @@ def parser() -> argparse.ArgumentParser:
         metavar="KPC",
         help="maximum gas smoothing length in physical kpc (uncapped by default)",
     )
+    result.add_argument(
+        "--sph-near-radius",
+        type=float,
+        metavar="KPC",
+        help="fixed near SPH radius in physical kpc (default: adaptive; 0 uses far sampling)",
+    )
+    result.add_argument(
+        "--sph-target-fps",
+        type=float,
+        default=DEFAULT_SPH_RAMP.target_fps,
+        metavar="FPS",
+        help="moving-camera FPS target for automatic SPH tuning (default %(default)g)",
+    )
+    result.add_argument(
+        "--sph-ramp-up",
+        type=float,
+        default=DEFAULT_SPH_RAMP.ramp_up,
+        metavar="FRACTION",
+        help="fraction of the distance span added per fast frame (default %(default)g)",
+    )
+    result.add_argument(
+        "--sph-ramp-down",
+        type=float,
+        default=DEFAULT_SPH_RAMP.ramp_down,
+        metavar="GAIN",
+        help="exponential gain for over-budget frames (default %(default)g)",
+    )
+    result.add_argument(
+        "--experimental-sph-compute",
+        action="store_true",
+        help="opt into experimental SPH compute on devices with FP32 atomics",
+    )
     result.add_argument("--color-by")
     result.add_argument("--cmap", default="twilight")
     result.add_argument("--linear", action="store_true")
@@ -149,6 +183,9 @@ def parser() -> argparse.ArgumentParser:
         help="fixed camera movement speed in physical kpc/s (default: scale with selection)",
     )
     result.add_argument("--render-scale", type=float, default=0.5)
+    result.add_argument(
+        "--debug", action="store_true", help="show live rendering diagnostics"
+    )
     result.add_argument(
         "--present-method",
         choices=("bitmap", "screen"),
@@ -277,8 +314,20 @@ def main(argv: list[str] | None = None) -> ParticleView:
         cli.error(f"--snapshot must be between 0 and {last}")
     try:
         simulation_base_path(args.simulation, args.model)
+        sph_ramp = SphRampSettings(
+            target_fps=args.sph_target_fps,
+            ramp_up=args.sph_ramp_up,
+            ramp_down=args.sph_ramp_down,
+        )
     except ValueError as exc:
         cli.error(str(exc))
+    if args.sph_near_radius is not None:
+        from swiftvis.viewer import validate_sph_near_radius
+
+        try:
+            validate_sph_near_radius(args.sph_near_radius)
+        except ValueError as exc:
+            cli.error(str(exc))
     import swiftsimio
     from swiftvis import visualize
 
@@ -295,20 +344,27 @@ def main(argv: list[str] | None = None) -> ParticleView:
         if args.particle_type == "gas":
             import wgpu
 
+            features = {"float32-blendable"}
+            if args.experimental_sph_compute:
+                features.add("shader-float32-atomic")
             wgpu.preconfigure_default_device(
-                "swiftvis-cli", preferred_features={"float32-blendable"}
+                "swiftvis-cli", preferred_features=features
             )
         return visualize(
             data,
             particle_type=args.particle_type,
             projection=args.projection,
             max_smoothing_length=args.max_smoothing_length,
+            sph_near_radius=args.sph_near_radius,
+            sph_ramp=sph_ramp,
+            experimental_sph_compute=args.experimental_sph_compute,
             color_by=args.color_by,
             cmap=args.cmap,
             logarithmic=False if args.linear else None,
             color_limits=tuple(args.color_limits) if args.color_limits else None,
             render_scale=args.render_scale,
             present_method=args.present_method,
+            debug=args.debug,
             fov=args.fov,
             near_clip=args.near_clip,
             movement_speed=args.movement_speed,

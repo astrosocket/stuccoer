@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import numpy as np
@@ -31,6 +32,7 @@ from .mapping import (
 )
 from .point_density import PointDensity
 from .properties import ParticleProperty, particle_properties, prefer_linear
+from .sph_quality import DEFAULT_SPH_RAMP, SphRampSettings
 
 if TYPE_CHECKING:
     from swiftgalaxy import SWIFTGalaxy
@@ -303,6 +305,24 @@ def movement_scale(selection: Selection) -> float:
     return max(selection["extent"], selection["max_size"], 0.001)
 
 
+def validate_sph_near_radius(radius: float | None) -> None:
+    """
+    Check the optional physical radius for the near SPH kernel path.
+
+    Parameters
+    ----------
+    radius : float or None
+        Fixed radius in physical kpc, or None for default SPH rendering.
+
+    Raises
+    ------
+    ValueError
+        If the radius is negative or nonfinite.
+    """
+    if radius is not None and (not np.isfinite(radius) or radius < 0):
+        raise ValueError("sph_near_radius must be nonnegative and finite, or None")
+
+
 @dataclass
 class ParticleView:
     """
@@ -340,6 +360,13 @@ class ParticleView:
         Cached render arrays and fields for each loaded scope.
     max_smoothing_length : float or None
         Maximum physical gas smoothing length in kpc for every scope.
+    sph_near_radius : float or None
+        Fixed SPH near radius in physical kpc, or None for automatic tuning in
+        the native window and projected-size selection on supplied canvases.
+    sph_ramp : SphRampSettings
+        Frame target and rates for adaptive SPH during camera motion.
+    experimental_sph_compute : bool
+        Whether to request experimental SPH compute on a compatible device.
     movement_speed : float or None
         Fixed physical kpc/s, or None to scale speed with the selection size.
     window : OverlayWindow or None
@@ -375,6 +402,9 @@ class ParticleView:
     r200_radius: float | None = None
     size_scale: float = SPH_SIZE_SCALE
     max_smoothing_length: float | None = field(default=None, kw_only=True)
+    sph_near_radius: float | None = field(default=None, kw_only=True)
+    sph_ramp: SphRampSettings = field(default=DEFAULT_SPH_RAMP, kw_only=True)
+    experimental_sph_compute: bool = field(default=False, kw_only=True)
     selection_sources: dict[bool, SWIFTDataset | SWIFTGalaxy] = field(
         default_factory=dict
     )
@@ -739,6 +769,14 @@ class ParticleView:
             logarithmic = False
         value_range, hidden = projected_gas_range(stats, cmap, logarithmic, limits)
         quantity_changed = name != self.color_by
+        if (
+            self.window is not None
+            and limits is None
+            and not quantity_changed
+            and logarithmic == self.logarithmic
+        ):
+            # Keep the displayed limits until a stationary draw can run Auto.
+            value_range = self.value_range
         self.sph_mapping.cmap = cmap
         self.apply_sph_mapping((name, logarithmic, value_range, hidden))
         if limits is None:
@@ -981,6 +1019,30 @@ class ParticleView:
         else:
             self.controller.speed = float(speed)
 
+    def accept_input(self) -> None:
+        """Restart idle SPH timing for a viewer input event."""
+        if self.splats is not None:
+            self.splats.accept_input()
+
+    def set_sph_near_radius(self, radius: float | None) -> None:
+        """
+        Set the radius of the near SPH region and redraw the projection.
+
+        Parameters
+        ----------
+        radius : float or None
+            Fixed radius around the camera in physical kpc. Zero uses far
+            sampling throughout. None restores automatic tuning in the native
+            window or projected-size selection on a supplied canvas.
+        """
+        validate_sph_near_radius(radius)
+        if radius == self.sph_near_radius:
+            return
+        self.sph_near_radius = radius
+        if self.splats is not None:
+            self.splats.dirty = True
+        self.canvas.request_draw()
+
     def set_render_scale(self, scale: float) -> None:
         """
         Set internal width/height relative to the canvas's physical resolution.
@@ -1007,6 +1069,9 @@ def visualize(
     alpha: float | None = None,
     size_scale: float | None = None,
     max_smoothing_length: float | None = None,
+    sph_near_radius: float | None = None,
+    sph_ramp: SphRampSettings = DEFAULT_SPH_RAMP,
+    experimental_sph_compute: bool = False,
     projection: str = "mean",
     point_size: float = 0.1,
     render_scale: float = 0.5,
@@ -1018,6 +1083,7 @@ def visualize(
     particle_selections: Mapping[str, SWIFTDataset | SWIFTGalaxy] | None = None,
     canvas: BaseRenderCanvas | None = None,
     present_method: Literal["bitmap", "screen"] = "bitmap",
+    debug: bool = False,
     start_loop: bool = True,
 ) -> ParticleView:
     """
@@ -1044,6 +1110,16 @@ def visualize(
     max_smoothing_length : float | None
         Maximum physical gas smoothing length in kpc before kernel scaling.
         None uses the original smoothing lengths.
+    sph_near_radius : float | None
+        Fixed SPH near radius around the camera in physical kpc. Zero uses far
+        sampling throughout. None tunes the radius automatically in the native
+        window and selects by projected kernel size on supplied canvases.
+    sph_ramp : SphRampSettings, optional
+        Moving-camera FPS target, upward step and exponential backoff gain.
+        Over three stationary seconds the target decays to at most 10 FPS.
+    experimental_sph_compute : bool
+        Use experimental SPH compute if the shared device has
+        shader-float32-atomic enabled.
     projection : str
         Mean scalar projection or sum per physical kpc squared.
     point_size : float
@@ -1067,6 +1143,8 @@ def visualize(
     present_method : {"bitmap", "screen"}
         Native Qt presentation mode. Screen mode falls back to bitmap if the
         canvas cannot use a direct WebGPU surface. Supplied canvases set their own mode.
+    debug : bool
+        Start the native Qt viewer with the live debug overlay visible.
     start_loop : bool
         Whether to start the event loop after creating the viewer.
 
@@ -1115,6 +1193,7 @@ def visualize(
         not np.isfinite(max_smoothing_length) or max_smoothing_length <= 0
     ):
         raise ValueError("max_smoothing_length must be positive and finite, or None")
+    validate_sph_near_radius(sph_near_radius)
     if not np.isfinite(point_size) or point_size <= 0:
         raise ValueError("point_size must be positive and finite")
     if not 1 <= fov <= 179:
@@ -1209,6 +1288,12 @@ def visualize(
 
         window, renderer = create_window_renderer(present_method, render_scale)
         canvas = window.canvas
+        if sizes is not None:
+            # Keep the native pacing ceiling above the moving SPH budget so
+            # scheduler delay alone cannot exhaust its timing headroom.
+            canvas.set_update_mode(
+                "continuous", max_fps=max(60, 1.25 * sph_ramp.target_fps)
+            )
     else:
         renderer = gfx.WgpuRenderer(canvas, pixel_scale=render_scale)
     scene = gfx.Scene()
@@ -1286,6 +1371,9 @@ def visualize(
         r200_radius=boundary[0] if boundary is not None else None,
         size_scale=size_scale,
         max_smoothing_length=max_smoothing_length,
+        sph_near_radius=sph_near_radius,
+        sph_ramp=sph_ramp,
+        experimental_sph_compute=experimental_sph_compute,
         projection=projection,
         selection_sources=selection_sources,
         selections={all_cells: selection},
@@ -1315,10 +1403,13 @@ def visualize(
 
     def draw() -> None:
         """Draw the current scene."""
+        # Consecutive native draw starts include the preceding presentation.
+        frame_start = perf_counter()
         renderer.render(background_scene, background_camera, flush=False)
         # The background render advances the camera and flushes pending
         # pygfx uploads before the projections read any shared GPU buffers.
         if view.splats is not None:
+            view.splats.tune_near_radius(frame_start)
             view.splats.render()
         for density in view.point_densities.values():
             density.render()
@@ -1327,6 +1418,8 @@ def visualize(
                 projection_scene, background_camera, clear=False, flush=False
             )
         renderer.render(scene, camera, clear=False)
+        if window is not None and not window.debug_panel.isHidden():
+            window.update_debug_overlay(frame_start)
 
     canvas.request_draw(draw)
 
@@ -1349,8 +1442,39 @@ def visualize(
 
     renderer.add_event_handler(prepare_frame, "before_render")
     if window is not None:
+
+        def accept_canvas_input(event: dict) -> None:
+            """
+            Restart idle timing for a deliberate canvas interaction.
+
+            Parameters
+            ----------
+            event : dict
+                Input event accepted by the canvas.
+            """
+            if (
+                event["event_type"] != "pointer_move"
+                or event.get("buttons")
+                or event.get("ntouches")
+            ):
+                view.accept_input()
+
+        canvas.add_event_handler(
+            accept_canvas_input,
+            "key_down",
+            "key_up",
+            "char",
+            "pointer_down",
+            "pointer_up",
+            "pointer_move",
+            "double_click",
+            "wheel",
+            order=-1,
+        )
         window.attach(view)
         window.attach_overlays(view)
+        if debug:
+            window.show_debug_overlay(True)
         window.show()
     if start_loop:
         if window is not None:

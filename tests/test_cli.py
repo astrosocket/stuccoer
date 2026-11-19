@@ -21,6 +21,11 @@ def test_module_runs_cli() -> None:
     assert "--snapshot-file" in result.stdout
     assert "--halo-index" in result.stdout
     assert "--max-smoothing-length KPC" in result.stdout
+    assert "--sph-near-radius KPC" in result.stdout
+    assert "--sph-target-fps FPS" in result.stdout
+    assert "--sph-ramp-up FRACTION" in result.stdout
+    assert "--sph-ramp-down GAIN" in result.stdout
+    assert "--experimental-sph-compute" in result.stdout
     assert "--fov" in result.stdout
     assert "--near-clip" in result.stdout
     assert "--backend" not in result.stdout
@@ -79,6 +84,7 @@ def test_local_cli_passes_loaded_data_to_viewer(
             "45.5",
             "--near-clip",
             "0.25",
+            "--debug",
         ]
     )
     load.assert_called_once_with("local.hdf5")
@@ -92,29 +98,68 @@ def test_local_cli_passes_loaded_data_to_viewer(
     assert options["render_scale"] == 0.75
     assert options["fov"] == 45.5
     assert options["near_clip"] == 0.25
+    assert options["debug"] is True
 
 
-def test_cli_passes_max_smoothing_length(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "near_radius, experimental",
+    [(None, False), (0.0, True), (125.5, False)],
+)
+def test_cli_passes_sph_options(
+    monkeypatch: pytest.MonkeyPatch,
+    near_radius: float | None,
+    experimental: bool,
+) -> None:
     """
-    Forward the physical smoothing-length cap to the gas viewer.
+    Pass SPH settings to the viewer and request FP32 atomics only on opt-in.
 
     Parameters
     ----------
     monkeypatch : pytest.MonkeyPatch
         Fixture used to isolate snapshot loading and GPU setup.
+    near_radius : float or None
+        Physical near cutoff passed on the command line.
+    experimental : bool
+        Whether the command line explicitly requests experimental compute.
     """
     import swiftsimio
     import wgpu
 
     import swiftvis
+    from swiftvis.sph_quality import SphRampSettings
 
     launch = Mock()
+    configure = Mock()
     monkeypatch.setattr(swiftsimio, "load", Mock())
-    monkeypatch.setattr(wgpu, "preconfigure_default_device", Mock())
+    monkeypatch.setattr(wgpu, "preconfigure_default_device", configure)
     monkeypatch.setattr(swiftvis, "visualize", launch)
-    main.main(["--snapshot-file", "local.hdf5", "--max-smoothing-length", "2.5"])
+    args = [
+        "--snapshot-file",
+        "local.hdf5",
+        "--max-smoothing-length",
+        "2.5",
+        "--sph-target-fps",
+        "40",
+        "--sph-ramp-up",
+        "0.02",
+        "--sph-ramp-down",
+        "4",
+    ]
+    if near_radius is not None:
+        args.extend(("--sph-near-radius", str(near_radius)))
+    features = {"float32-blendable"}
+    if experimental:
+        args.append("--experimental-sph-compute")
+        features.add("shader-float32-atomic")
+    main.main(args)
 
     assert launch.call_args.kwargs["max_smoothing_length"] == 2.5
+    assert launch.call_args.kwargs["sph_near_radius"] == near_radius
+    assert launch.call_args.kwargs["sph_ramp"] == SphRampSettings(
+        target_fps=40, ramp_up=0.02, ramp_down=4
+    )
+    assert launch.call_args.kwargs["experimental_sph_compute"] == experimental
+    configure.assert_called_once_with("swiftvis-cli", preferred_features=features)
 
 
 @pytest.mark.parametrize(
@@ -127,6 +172,12 @@ def test_cli_passes_max_smoothing_length(monkeypatch: pytest.MonkeyPatch) -> Non
         ["--snapshot-file", "local.hdf5", "--max-smoothing-length", "-1"],
         ["--snapshot-file", "local.hdf5", "--max-smoothing-length", "inf"],
         ["--snapshot-file", "local.hdf5", "--max-smoothing-length", "nan"],
+        ["--snapshot-file", "local.hdf5", "--sph-near-radius", "-1"],
+        ["--snapshot-file", "local.hdf5", "--sph-near-radius", "inf"],
+        ["--snapshot-file", "local.hdf5", "--sph-near-radius", "nan"],
+        ["--snapshot-file", "local.hdf5", "--sph-target-fps", "0"],
+        ["--snapshot-file", "local.hdf5", "--sph-ramp-up", "1.5"],
+        ["--snapshot-file", "local.hdf5", "--sph-ramp-down", "inf"],
         ["--snapshot-file", "local.hdf5", "--movement-speed", "0"],
         ["--snapshot-file", "local.hdf5", "--fov", "0"],
         ["--snapshot-file", "local.hdf5", "--fov", "180"],

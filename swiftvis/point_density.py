@@ -14,20 +14,22 @@ import pygfx as gfx
 import wgpu
 from pygfx.renderers.wgpu import Binding
 
-from .gpu import PARAMS_WGSL, GPUProjection
+from .gpu import PARAMS_WGSL, VISIBLE_PARTICLES_WGSL, GPUProjection
 from .mapping import DENSITY_UNITS as DENSITY_UNITS
 from .mapping import NUMBER_DENSITY as NUMBER_DENSITY
 from .mapping import ColorMapping
+from .spatial import PARTICLE_BLOCK_SIZE, ParticleBlocks, spatial_order
 
 _COUNT_WGSL = (
     PARAMS_WGSL
+    + VISIBLE_PARTICLES_WGSL
     + """
 @group(0) @binding(1) var<storage, read> positions: array<f32>;
 @group(0) @binding(2) var<storage, read_write> counts: array<atomic<u32>>;
 @compute @workgroup_size(64)
 fn count_points(@builtin(global_invocation_id) id: vec3<u32>,
                 @builtin(num_workgroups) groups: vec3<u32>) {
-    let index = id.x + id.y * groups.x * 64u;
+    let index = particle_index(id.x + id.y * groups.x * 64u);
     if (index >= arrayLength(&positions) / 3u) { return; }
     let point = vec3<f32>(positions[index*3u], positions[index*3u+1u], positions[index*3u+2u]);
     let clip = p.camera * vec4<f32>(point, 1.0);
@@ -183,17 +185,24 @@ class PointDensity(GPUProjection[DensityState]):
         resource = cast(gfx.Geometry, self.view.points.geometry).positions
         positions = resource.data
         self.particle_count = len(positions)
-        # Bind the existing xyz buffer. The background render synchronizes
-        # pending pygfx buffer updates before the count pass reads it.
-        if not len(positions):
+        reordered = self.particle_count > PARTICLE_BLOCK_SIZE
+        if reordered:
+            positions = positions[spatial_order(positions)]
+        self.block_bounds = ParticleBlocks.from_positions(
+            positions, block_size=PARTICLE_BLOCK_SIZE
+        )
+        self.create_compute_block_buffer()
+
+        if not self.particle_count:
             self.buffer = self.device.create_buffer(
                 size=12, usage=wgpu.BufferUsage.STORAGE
             )
-        elif not resource.usage & wgpu.BufferUsage.STORAGE:
+        elif reordered or not resource.usage & wgpu.BufferUsage.STORAGE:
             self.buffer = self.device.create_buffer_with_data(
                 data=positions, usage=wgpu.BufferUsage.STORAGE
             )
         else:
+            # The background render synchronizes pygfx uploads before counting.
             binding = Binding("positions", "buffer/read_only_storage", resource)
             entry, _ = binding.get_bind_group_descriptors(0)
             self.buffer = entry["resource"]["buffer"]
@@ -204,12 +213,13 @@ class PointDensity(GPUProjection[DensityState]):
     def bind_count(self) -> None:
         """Bind the current particle and count buffers for deposition."""
         self.count_bind = self.bind(
-            self.pipelines.deposition,
-            [
-                dict(buffer=self.uniform),
-                dict(buffer=self.buffer),
-                dict(buffer=self.counts),
-            ],
+            cast(wgpu.GPUComputePipeline, self.pipelines.deposition),
+            {
+                0: dict(buffer=self.uniform),
+                1: dict(buffer=self.buffer),
+                2: dict(buffer=self.counts),
+                4: dict(buffer=self.compute_block_buffer),
+            },
         )
 
     def create_accumulation(self, size: tuple[int, int]) -> None:
@@ -294,17 +304,13 @@ class PointDensity(GPUProjection[DensityState]):
             Command encoder receiving the render commands.
         """
         encoder.clear_buffer(self.counts)
-        if self.particle_count:
+        if self.visible_blocks.any():
             compute = encoder.begin_compute_pass()
             compute.set_pipeline(
                 cast(wgpu.GPUComputePipeline, self.pipelines.deposition)
             )
             compute.set_bind_group(0, self.count_bind)
-            groups = (self.particle_count + 63) // 64
-            width = min(
-                groups, self.device.limits["max-compute-workgroups-per-dimension"]
-            )
-            compute.dispatch_workgroups(width, (groups + width - 1) // width)
+            self.dispatch_visible_particles(compute)
             compute.end()
 
     def prepare_particles(self) -> None:

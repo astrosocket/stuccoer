@@ -5,8 +5,10 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import wgpu
 from matplotlib import colormaps
 
+from swiftvis import gpu
 from swiftvis.viewer import ParticleView
 from tests.render_data import draw_frame, read_sph_plane, sph_data
 
@@ -131,6 +133,295 @@ def test_sum_conserves_mass_after_particle_reordering(
     np.testing.assert_allclose(*projections, rtol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "projection, field, expected_numerator, expected_denominator",
+    [("sum", "masses", 4, 2), ("mean", "temperatures", 310, 4)],
+)
+def test_unresolved_kernels_deposit_integrals_in_the_owning_pixel(
+    offscreen_view: Callable[..., ParticleView],
+    projection: str,
+    field: str,
+    expected_numerator: float,
+    expected_denominator: float,
+) -> None:
+    """
+    Preserve both accumulation channels for unequal subpixel kernels.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    projection : str
+        SPH projection mode under test.
+    field : str
+        Quantity to project.
+    expected_numerator : float
+        Integrated scalar in the sum or mass-weighted mean numerator.
+    expected_denominator : float
+        Integrated particle count or mass in the denominator.
+    """
+    view = offscreen_view(
+        sph_data(lengths=[0.1, 0.49]),
+        projection=projection,
+        color_by=field,
+        size_scale=2,
+    )
+    view.camera.fov = 0
+    # The 128 by 96 viewport now has 1 kpc pixels and projects the origin
+    # to (65.25, 47.75), inside row 47, column 65.
+    view.camera.width = view.camera.height = 96
+    view.camera.local.x = -1.25
+    view.camera.local.y = -0.25
+    draw_frame(view)
+
+    splats = view.splats
+    assert splats is not None
+    assert splats.accumulation is not None and splats.denominator is not None
+    numerator = read_sph_plane(view, splats.accumulation)
+    denominator = read_sph_plane(view, splats.denominator)
+    np.testing.assert_array_equal(np.argwhere(numerator != 0), [[47, 65]])
+    np.testing.assert_array_equal(np.argwhere(denominator != 0), [[47, 65]])
+    assert numerator[47, 65] * splats.value_scale * splats.weight_scale == (
+        pytest.approx(expected_numerator, rel=1e-6)
+    )
+    assert denominator[47, 65] * splats.weight_scale == pytest.approx(
+        expected_denominator, rel=1e-6
+    )
+
+
+def test_unresolved_and_resolved_kernels_share_weighted_mean(
+    offscreen_view: Callable[..., ParticleView],
+) -> None:
+    """
+    Accumulate resolved and unresolved weights together where kernels overlap.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    """
+    view = offscreen_view(sph_data(lengths=[0.4, 8.0]), size_scale=2)
+    view.camera.fov = 0
+    view.camera.width = view.camera.height = 96
+    view.camera.local.x = -0.5
+    view.camera.local.y = 0.5
+    draw_frame(view)
+
+    splats = view.splats
+    assert splats is not None
+    assert splats.accumulation is not None and splats.denominator is not None
+    numerator = read_sph_plane(view, splats.accumulation)
+    denominator = read_sph_plane(view, splats.denominator)
+    resolved_weight = 3 * 7 / (np.pi * 8**2)
+    assert denominator.sum(dtype=np.float64) * splats.weight_scale == pytest.approx(
+        4, rel=1e-3
+    )
+    assert denominator[48, 64] * splats.weight_scale == pytest.approx(
+        1 + resolved_weight, rel=1e-6
+    )
+    assert numerator[48, 64] / denominator[48, 64] * splats.value_scale == (
+        pytest.approx((10 + 100 * resolved_weight) / (1 + resolved_weight), rel=1e-6)
+    )
+    assert denominator[48, 65] > 0
+    assert numerator[48, 65] / denominator[48, 65] * splats.value_scale == (
+        pytest.approx(100, rel=1e-6)
+    )
+
+
+@pytest.mark.parametrize("projection", ["mean", "sum"])
+def test_hybrid_narrow_kernels_match_raster(
+    offscreen_view: Callable[..., ParticleView],
+    gpu_device: wgpu.GPUDevice,
+    projection: str,
+) -> None:
+    """
+    Match FP32 raster deposition at the point and narrow-kernel boundaries.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    gpu_device : wgpu.GPUDevice
+        Device configured by the test fixture.
+    projection : str
+        SPH projection mode under test.
+    """
+    if gpu.SPH_COMPUTE_FEATURE not in gpu_device.features:
+        pytest.skip("No WebGPU device with shader-float32-atomic enabled")
+
+    source = sph_data(
+        temperatures=(10, -20, 50, 100, 125, -35),
+        masses=(1, 2, 3, 4, 5, 6),
+        positions=[
+            [0.3125, -0.4375, 0],
+            [0.8125, -0.1875, 0],
+            [-0.375, 0.125, 0],
+            [1.3125, -0.125, 0],
+            [-64.25, 0.125, 0],
+            [64.25, -0.25, 0],
+        ],
+        lengths=[0.49, 0.51, 1.99, 2.01, 0.75, 2.01],
+    )
+    options = dict(
+        projection=projection,
+        color_by="temperatures",
+        logarithmic=False,
+        color_limits=(-50, 150),
+        size_scale=2,
+    )
+    hybrid = offscreen_view(source, experimental_sph_compute=True, **options)
+    assert hybrid.splats is not None and hybrid.splats.use_compute
+    raster = offscreen_view(source, **options)
+    assert raster.splats is not None and not raster.splats.use_compute
+
+    frames = []
+    numerators = []
+    denominators = []
+    for view in (hybrid, raster):
+        view.camera.fov = 0
+        # 1 kpc per pixel. The edge particles' centres are outside the
+        # viewport, but the narrow and wide footprints overlap it.
+        view.camera.width = view.camera.height = 96
+        view.camera.local.x = view.camera.local.y = 0
+        frames.append(draw_frame(view))
+        splats = view.splats
+        assert splats is not None
+        assert splats.accumulation is not None and splats.denominator is not None
+        numerators.append(read_sph_plane(view, splats.accumulation))
+        denominators.append(read_sph_plane(view, splats.denominator))
+
+    assert denominators[1][:, 0].any() and denominators[1][:, -1].any()
+    np.testing.assert_array_equal(denominators[0] > 0, denominators[1] > 0)
+    for compute, reference in (numerators, denominators):
+        np.testing.assert_allclose(compute, reference, rtol=1e-4, atol=1e-7)
+    np.testing.assert_allclose(frames[0], frames[1], atol=2)
+
+
+@pytest.mark.parametrize("use_compute", [False, True])
+def test_sph_frustum_culling_preserves_edge_footprints(
+    offscreen_view: Callable[..., ParticleView],
+    gpu_device: wgpu.GPUDevice,
+    monkeypatch: pytest.MonkeyPatch,
+    use_compute: bool,
+) -> None:
+    """
+    Cull disjoint offscreen blocks while preserving edge and central deposition.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    gpu_device : wgpu.GPUDevice
+        Device configured by the test fixture.
+    monkeypatch : pytest.MonkeyPatch
+        Fixture making each particle independently cullable.
+    use_compute : bool
+        Exercise the hybrid path when compatible atomics are enabled.
+    """
+    if use_compute and gpu.SPH_COMPUTE_FEATURE not in gpu_device.features:
+        pytest.skip("No WebGPU device with shader-float32-atomic enabled")
+    positions = [
+        [400, 0, 0],
+        [-64.25, 0.125, 0],
+        [0, 0, 0],
+        [64.25, 0.25, 0],
+        [0, 0, 50],
+    ]
+    source = sph_data(
+        temperatures=(1, 2, 4, 8, 16),
+        masses=(2, 3, 5, 7, 11),
+        positions=positions,
+        lengths=[1.5, 0.75, 0.4, 3, 1.5],
+    )
+    options = dict(
+        size_scale=2, color_limits=(1, 16), experimental_sph_compute=use_compute
+    )
+    reference = offscreen_view(source, **options)
+    monkeypatch.setattr(gpu, "PARTICLE_BLOCK_SIZE", 1)
+    monkeypatch.setattr(gpu, "spatial_order", lambda xyz: np.array([3, 4, 1, 0, 2]))
+    culled = offscreen_view(source, **options)
+    planes = []
+    for view in (reference, culled):
+        view.camera.fov = 0
+        view.camera.width = view.camera.height = 96
+        view.camera.depth_range = (0.1, 100)
+        view.camera.local.position = (0, 0, 20)
+        draw_frame(view)
+        splats = view.splats
+        assert splats is not None
+        assert splats.accumulation is not None and splats.denominator is not None
+        planes.append(
+            (
+                read_sph_plane(view, splats.accumulation),
+                read_sph_plane(view, splats.denominator),
+            )
+        )
+
+    assert planes[1][1][:, 0].any() and planes[1][1][:, -1].any()
+    np.testing.assert_allclose(planes[1], planes[0], rtol=1e-6, atol=1e-8)
+    splats = culled.splats
+    assert splats is not None and splats.denominator is not None
+    np.testing.assert_array_equal(
+        splats.visible_blocks, [True, False, True, False, True]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(getattr(source, "gas").coordinates), positions
+    )
+
+    culled.camera.local.x = 1000
+    draw_frame(culled)
+    assert not splats.visible_blocks.any()
+    assert not read_sph_plane(culled, splats.denominator).any()
+
+
+@pytest.mark.parametrize("use_compute", [False, True])
+def test_spherical_cutoff_changes_spatial_deposition(
+    offscreen_view: Callable[..., ParticleView],
+    gpu_device: wgpu.GPUDevice,
+    use_compute: bool,
+) -> None:
+    """
+    Collapse distant kernels and update the cutoff on a stationary camera.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    gpu_device : wgpu.GPUDevice
+        Device configured by the test fixture.
+    use_compute : bool
+        Exercise the hybrid path when compatible atomics are enabled.
+    """
+    if use_compute and gpu.SPH_COMPUTE_FEATURE not in gpu_device.features:
+        pytest.skip("No WebGPU device with shader-float32-atomic enabled")
+    view = offscreen_view(
+        sph_data(positions=[[-0.25, -0.25, 0], [8.25, -0.25, 0]], lengths=[1.5, 3]),
+        size_scale=2,
+        sph_near_radius=11,
+        experimental_sph_compute=use_compute,
+    )
+    view.camera.fov = 0
+    view.camera.width = view.camera.height = 96
+    view.camera.local.position = (0, 0, 10)
+    draw_frame(view)
+    splats = view.splats
+    assert splats is not None and splats.denominator is not None
+    denominator = read_sph_plane(view, splats.denominator)
+    assert np.count_nonzero(denominator[:, :68]) > 1
+    np.testing.assert_array_equal(np.argwhere(denominator[:, 68:] > 0), [[48, 4]])
+
+    view.set_sph_near_radius(0)
+    draw_frame(view)
+    denominator = read_sph_plane(view, splats.denominator)
+    np.testing.assert_array_equal(np.argwhere(denominator > 0), [[48, 63], [48, 72]])
+    assert denominator.sum(dtype=np.float64) * splats.weight_scale == pytest.approx(4)
+
+    view.set_sph_near_radius(None)
+    draw_frame(view)
+    denominator = read_sph_plane(view, splats.denominator)
+    assert np.count_nonzero(denominator[:, 68:]) > 1
+
+
 @pytest.mark.parametrize("projection", ["mean", "sum"])
 @pytest.mark.parametrize("logarithmic", [False, True])
 def test_automatic_limits_follow_projected_pixels(
@@ -245,18 +536,19 @@ def test_sph_work_tracks_changed_inputs(
     ] * splats.value_scale == pytest.approx(10)
 
     deposit = Mock(wraps=splats.encode_deposition)
-    resolve = Mock(wraps=splats.draw_pass)
+    render_pass = Mock(wraps=splats.begin_draw_pass)
     monkeypatch.setattr(splats, "encode_deposition", deposit)
-    monkeypatch.setattr(splats, "draw_pass", resolve)
+    monkeypatch.setattr(splats, "begin_draw_pass", render_pass)
     position_buffer = splats.position_buffer
     np.testing.assert_array_equal(draw_frame(view), first)
     deposit.assert_not_called()
-    resolve.assert_not_called()
+    render_pass.assert_not_called()
 
     view.set_colors(cmap="magma", color_limits=(1, 200), logarithmic=False)
     assert np.any(draw_frame(view) != first)
     deposit.assert_not_called()
-    resolve.assert_called_once()
+    render_pass.assert_called_once()
+    assert render_pass.call_args.args[1] is splats.output_view
 
     view.camera.local.x += 0.5
     draw_frame(view)

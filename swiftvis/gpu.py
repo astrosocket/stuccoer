@@ -18,10 +18,16 @@ import wgpu
 from matplotlib import colormaps
 from pygfx.renderers.wgpu import Binding, GfxTextureView
 
+from .sph_compute import SPH_COMPUTE_WGSL
+from .sph_quality import AdaptiveSphRadius, FrameTimeRamp
+from .spatial import PARTICLE_BLOCK_SIZE, ParticleBlocks, spatial_order
+
 ProjectionView = TypeVar("ProjectionView", bound="ParticleView | DensityState")
+SPH_COMPUTE_FEATURE = "shader-float32-atomic"
 _EMPTY_EXTREMA = np.array([0xFFFFFFFF, 0, 0, 0], dtype=np.uint32)
 _BOUNDS_BYTES = 32
 _HISTOGRAM_BINS = 1024
+_ALL_PARTICLES = np.zeros(2, dtype=np.uint32)
 
 PARAMS_WGSL = """
 struct Params {
@@ -29,60 +35,130 @@ struct Params {
     projection: vec4<f32>, // projection diagonal, target width/height
     mapping: vec4<f32>,    // scaled limits, logarithmic, image opacity
     resolve: vec4<f32>,    // sum multiplier, sum mode, automatic bounds, point diameter
+    sph_cutoff: vec4<f32>, // camera xyz and squared near radius, or -1 to disable
 };
 @group(0) @binding(0) var<uniform> p: Params;
 """
 
-_SPLAT_WGSL = (
+VISIBLE_PARTICLES_WGSL = """
+@group(0) @binding(4) var<storage, read> visible_particles: array<u32>;
+
+fn particle_index(index: u32) -> u32 {
+    let block_size = visible_particles[0];
+    if (block_size == 0u) { return index; }
+    if (index >= visible_particles[1]) { return 0xffffffffu; }
+    return visible_particles[2u + index / block_size] + index % block_size;
+}
+"""
+
+_DEPOSITION_WGSL = """
+struct Deposition {
+    @location(0) numerator: f32,
+    @location(1) denominator: f32,
+};
+"""
+
+_SPLAT_INPUT_WGSL = (
     PARAMS_WGSL
+    + _DEPOSITION_WGSL
     + """
 @group(0) @binding(1) var<storage, read> positions: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> coefficients: array<vec2<f32>>;
+const CLIPPED = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+fn outside_depth(clip: vec4<f32>) -> bool {
+    return !(clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w);
+}
+fn below_pixel_diameter(radius_scale: vec2<f32>, depth: f32, diameter: f32) -> bool {
+    // Compare projected diameters on both axes without a perspective divide.
+    return all(radius_scale * p.projection.zw < vec2<f32>(depth * diameter));
+}
+fn beyond_sph_cutoff(position: vec3<f32>) -> bool {
+    if (p.sph_cutoff.w < 0.0) { return false; }
+    let offset = position - p.sph_cutoff.xyz;
+    return dot(offset, offset) >= p.sph_cutoff.w;
+}
+fn wendland(r: f32) -> f32 {
+    // Normalized 2D Wendland C2. The coefficients supply the physical 1/H^2.
+    let t = 1.0-r;
+    return 2.228169203 * t*t*t*t * (1.0+4.0*r);
+}
+"""
+)
+
+_SPLAT_WGSL = (
+    _SPLAT_INPUT_WGSL
+    + """
 struct Vertex {
     @builtin(position) position: vec4<f32>,
     @location(0) coord: vec2<f32>,
     @location(1) @interpolate(flat) coefficients: vec2<f32>,
 };
-@vertex
-fn vs_main(@builtin(vertex_index) vertex: u32,
-           @builtin(instance_index) index: u32) -> Vertex {
+fn splat_vertex(vertex: u32, index: u32, min_diameter: f32) -> Vertex {
     let position_h = positions[index];
     let clip = p.camera * vec4<f32>(position_h.xyz, 1.0);
-    var out: Vertex;
     // Clip whole splats whose centres are behind the eye or outside near/far.
-    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
-        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-        out.coord = vec2<f32>(2.0);
-        out.coefficients = vec2<f32>(0.0);
-        return out;
+    if (outside_depth(clip)) { return Vertex(CLIPPED, vec2<f32>(0.0), vec2<f32>(0.0)); }
+    let radius_scale = position_h.w * abs(p.projection.xy);
+    if (beyond_sph_cutoff(position_h.xyz) ||
+        below_pixel_diameter(radius_scale, clip.w, min_diameter)) {
+        return Vertex(CLIPPED, vec2<f32>(0.0), vec2<f32>(0.0));
     }
     let corners = array<vec2<f32>, 4>(
         vec2<f32>(-1.0,-1.0), vec2<f32>(1.0,-1.0), vec2<f32>(-1.0,1.0),
         vec2<f32>(1.0,1.0));
-    let radius = position_h.w * abs(p.projection.xy) / clip.w;
-    // Broaden unresolved kernels to a 2-pixel support radius. Rescale their
-    // amplitude to preserve the analytic integral, avoiding vanishing splats.
+    let radius = radius_scale / clip.w;
+    // Broaden small splats to a 2-pixel radius for adequate kernel sampling.
     let effective = max(radius, 4.0 / p.projection.zw);
     let correction = (radius.x * radius.y) / (effective.x * effective.y);
-    out.position = vec4<f32>(clip.xy + corners[vertex] * effective * clip.w,
-                             clip.z, clip.w);
-    out.coord = corners[vertex];
-    out.coefficients = coefficients[index] * correction;
-    return out;
+    return Vertex(vec4<f32>(clip.xy + corners[vertex] * effective * clip.w, clip.z, clip.w),
+                  corners[vertex], coefficients[index] * correction);
 }
-struct Deposition {
-    @location(0) numerator: f32,
-    @location(1) denominator: f32,
-};
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32,
+           @builtin(instance_index) index: u32) -> Vertex {
+    return splat_vertex(vertex, index, 1.0);
+}
+@vertex
+fn vs_wide(@builtin(vertex_index) vertex: u32,
+           @builtin(instance_index) index: u32) -> Vertex {
+    return splat_vertex(vertex, index, 4.0);
+}
 @fragment
 fn fs_main(in: Vertex) -> Deposition {
     let r = length(in.coord);
     if (r >= 1.0) { discard; }
-    // Normalized 2D Wendland C2: 7/(pi H^2) (1-r/H)^4 (1+4r/H).
-    // Physical 1/H^2 and global precision scaling are in coefficients.
-    let t = 1.0-r;
-    let kernel = 2.228169203 * t*t*t*t * (1.0+4.0*r);
+    let kernel = wendland(r);
     return Deposition(in.coefficients.x * kernel, in.coefficients.y * kernel);
+}
+"""
+)
+
+_SUBPIXEL_WGSL = (
+    _SPLAT_INPUT_WGSL
+    + """
+struct Vertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) coefficients: vec2<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
+    let position_h = positions[index];
+    let clip = p.camera * vec4<f32>(position_h.xyz, 1.0);
+    if (outside_depth(clip)) { return Vertex(CLIPPED, vec2<f32>(0.0)); }
+    let radius_scale = position_h.w * abs(p.projection.xy);
+    if (!beyond_sph_cutoff(position_h.xyz) &&
+        !below_pixel_diameter(radius_scale, clip.w, 1.0)) {
+        return Vertex(CLIPPED, vec2<f32>(0.0));
+    }
+    let pixel_radius = radius_scale * p.projection.zw * (0.5 / clip.w);
+    // Integrate the normalized kernel in pixel units. The radius product
+    // cancels 1/H^2 in the coefficients and converts to per-pixel area.
+    let integrated = coefficients[index] * (pixel_radius.x * pixel_radius.y);
+    return Vertex(clip, integrated);
+}
+@fragment
+fn fs_main(in: Vertex) -> Deposition {
+    return Deposition(in.coefficients.x, in.coefficients.y);
 }
 """
 )
@@ -104,20 +180,40 @@ fn resolve_value(sums: vec2<f32>) -> f32 {
 }
 """
 
-_LUT_WGSL = (
-    PARAMS_WGSL
-    + _TEXTURE_INPUT_WGSL
-    + _SCALAR_WGSL
-    + """
-@group(0) @binding(2) var lut: texture_2d<f32>;
-@group(0) @binding(3) var lut_sampler: sampler;
-@group(0) @binding(4) var<storage, read> auto_bounds: array<f32>;
+_FULLSCREEN_VERTEX_WGSL = """
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     let v = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),
                               vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0));
     return vec4<f32>(v[index],0.0,1.0);
 }
+"""
+
+_SPH_TRANSFER_WGSL = (
+    PARAMS_WGSL
+    + _DEPOSITION_WGSL
+    + _FULLSCREEN_VERTEX_WGSL
+    + """
+@group(0) @binding(1) var<storage, read> sums: array<vec2<f32>>;
+@fragment
+fn fs_main(@builtin(position) pixel: vec4<f32>) -> Deposition {
+    let index = u32(pixel.y) * u32(p.projection.z) + u32(pixel.x);
+    if (index >= arrayLength(&sums)) { return Deposition(0.0, 0.0); }
+    let value = sums[index];
+    return Deposition(value.x, value.y);
+}
+"""
+)
+
+_LUT_WGSL = (
+    PARAMS_WGSL
+    + _TEXTURE_INPUT_WGSL
+    + _SCALAR_WGSL
+    + _FULLSCREEN_VERTEX_WGSL
+    + """
+@group(0) @binding(2) var lut: texture_2d<f32>;
+@group(0) @binding(3) var lut_sampler: sampler;
+@group(0) @binding(4) var<storage, read> auto_bounds: array<f32>;
 @fragment
 fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let sums = load_sums(vec2<u32>(pixel.xy));
@@ -303,18 +399,35 @@ def require_sph_blending(device: wgpu.GPUDevice) -> None:
 
 
 @dataclass(frozen=True)
+class SplatPipelines:
+    """Pipelines for one-pixel deposits and rasterized Wendland kernels."""
+
+    points: wgpu.GPURenderPipeline
+    kernels: wgpu.GPURenderPipeline
+
+
+@dataclass(frozen=True)
+class HybridSplatPipelines:
+    """Compute deposition, texture transfer and wide-kernel rasterization."""
+
+    compute: wgpu.GPUComputePipeline
+    transfer: wgpu.GPURenderPipeline
+    kernels: wgpu.GPURenderPipeline
+
+
+@dataclass(frozen=True)
 class ProjectionPipelines:
     """Pipeline objects reusable by projections of one kind on one device."""
 
-    deposition: wgpu.GPURenderPipeline | wgpu.GPUComputePipeline
+    deposition: SplatPipelines | HybridSplatPipelines | wgpu.GPUComputePipeline
     mapping: wgpu.GPURenderPipeline
     range_layout: wgpu.GPUBindGroupLayout
     ranges: tuple[wgpu.GPUComputePipeline, ...]
 
 
-_PIPELINES: WeakValueDictionary[tuple[wgpu.GPUDevice, type], ProjectionPipelines] = (
-    WeakValueDictionary()
-)
+_PIPELINES: WeakValueDictionary[
+    tuple[wgpu.GPUDevice, type, bool], ProjectionPipelines
+] = WeakValueDictionary()
 
 
 class GPUProjection(ABC, Generic[ProjectionView]):
@@ -328,8 +441,13 @@ class GPUProjection(ABC, Generic[ProjectionView]):
     """
 
     input_wgsl: ClassVar[str]
+    minimum_pixel_radius: ClassVar[float] = 0.5
+    block_bounds: ParticleBlocks
+    compute_block_buffer: wgpu.GPUBuffer
 
-    def __init__(self, view: ProjectionView) -> None:
+    def __init__(
+        self, view: ProjectionView, *, experimental_compute: bool = False
+    ) -> None:
         """
         Create the GPU pipelines, shared resources and projection scene.
 
@@ -337,13 +455,15 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         ----------
         view : ParticleView or DensityState
             Viewer settings and geometry used by the projection.
+        experimental_compute : bool, optional
+            Cache the hybrid SPH pipelines separately from the raster pipelines.
         """
         self.view = view
         self.device = view.renderer.device
         self.uniform = self.device.create_buffer(
-            size=112, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
+            size=128, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
         )
-        key = (self.device, type(self))
+        key = (self.device, type(self), experimental_compute)
         pipelines = _PIPELINES.get(key)
         if pipelines is None:
             pipelines = self.create_pipelines()
@@ -358,10 +478,13 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         self.statistics_buffer: wgpu.GPUBuffer | None = None
         self.statistics_pending = False
         self.statistics_dirty = False
+        self.allow_range_lock = True
+        self.freeze_automatic_range = False
         self.histogram_counts = np.zeros(_HISTOGRAM_BINS, dtype=np.uint32)
         self.histogram_extent = (0.0, 1.0)
         self._histogram_key = None
         self.auto_range = (0.0, 1.0)
+        self._bounds_key: tuple[str, bool, float, str] | None = None
         self._range_scale: bool | None = None
         self._mapping_key = None
         self._lut_key = None
@@ -387,8 +510,44 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         self.accumulation: wgpu.GPUTexture | None = None
         self.value_scale = self.weight_scale = 1.0
         self._camera_key = None
+        self.visible_blocks = np.empty(0, dtype=bool)
         self.dirty = True
         self.upload_particles()
+
+    def create_compute_block_buffer(self) -> None:
+        """Allocate the visible block table for the current particle geometry."""
+        self.compute_block_buffer = self.device.create_buffer(
+            size=4 * (2 + len(self.block_bounds.lower)),
+            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+        )
+
+    def dispatch_visible_particles(self, compute: wgpu.GPUComputePassEncoder) -> None:
+        """
+        Dispatch one compute invocation per particle in the retained blocks.
+
+        Parameters
+        ----------
+        compute : wgpu.GPUComputePassEncoder
+            Open deposition pass with the particle and block buffers bound.
+        """
+        selected = np.flatnonzero(self.visible_blocks)
+        if not len(selected):
+            return
+
+        bounds = self.block_bounds
+        count = bounds.count
+        table = _ALL_PARTICLES
+        if len(selected) != len(self.visible_blocks):
+            block_size = bounds.block_size
+            tail = min(block_size, count - int(selected[-1]) * block_size)
+            count = (len(selected) - 1) * block_size + tail
+            table = np.empty(len(selected) + 2, dtype=np.uint32)
+            table[:2] = block_size, count
+            table[2:] = selected * block_size
+        self.device.queue.write_buffer(self.compute_block_buffer, 0, table)
+        groups = (count + 63) // 64
+        width = min(groups, self.device.limits["max-compute-workgroups-per-dimension"])
+        compute.dispatch_workgroups(width, (groups + width - 1) // width)
 
     def create_pipelines(self) -> ProjectionPipelines:
         """
@@ -441,8 +600,8 @@ class GPUProjection(ABC, Generic[ProjectionView]):
     @abstractmethod
     def create_deposition_pipeline(
         self,
-    ) -> wgpu.GPURenderPipeline | wgpu.GPUComputePipeline:
-        """Compile the pipeline used for particle deposition."""
+    ) -> SplatPipelines | HybridSplatPipelines | wgpu.GPUComputePipeline:
+        """Compile the pipelines used for particle deposition."""
 
     def pipeline(
         self,
@@ -451,6 +610,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         blend: dict | None,
         *,
         topology: wgpu.enums.PrimitiveTopologyEnum = "triangle-list",
+        vertex_entry: str = "vs_main",
     ) -> wgpu.GPURenderPipeline:
         """
         Create a render pipeline from shader code and blend settings.
@@ -465,6 +625,8 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             Colour blend settings, or None to disable blending.
         topology : str, optional
             Primitive topology.
+        vertex_entry : str, optional
+            Vertex shader entry point.
 
         Returns
         -------
@@ -474,7 +636,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         module = self.device.create_shader_module(code=code)
         return self.device.create_render_pipeline(
             layout="auto",
-            vertex=dict(module=module, entry_point="vs_main"),
+            vertex=dict(module=module, entry_point=vertex_entry),
             primitive=dict(topology=topology),
             fragment=dict(
                 module=module,
@@ -650,23 +812,37 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         # pygfx's cached descriptor is annotated only for transform classes.
         matrix = camera.camera_matrix  # ty: ignore[invalid-attribute-access]
         camera_key = matrix.tobytes()
-        deposit = self.dirty or camera_key != self._camera_key
+        camera_changed = camera_key != self._camera_key
+        deposit = self.dirty or camera_changed
         mapping = view.mapping
         name = mapping.color_by
         assert name is not None
         logarithmic = bool(mapping.logarithmic)
         automatic = name not in mapping.color_limits
+        window = view.window
+        self.freeze_automatic_range = (
+            window is not None and self._camera_key is not None and camera_changed
+        )
+        hold_automatic = automatic and self.freeze_automatic_range
+        bounds_key = (name, logarithmic, self.value_scale, view.projection)
+        # Keep the previously displayed GPU limits during motion. If the field
+        # or scale changed, use its current CPU limits until Auto can recompute.
+        resolve_automatic = automatic and (
+            not hold_automatic or self._bounds_key == bounds_key
+        )
         histogram_widget = view.histogram_widget
         need_statistics = automatic or histogram_widget is not None
         read_statistics = need_statistics and self.read_cpu_statistics()
         if deposit:
             self._range_scale = None
-        update_range = need_statistics and logarithmic != self._range_scale
-        window = view.window
+        update_range = (
+            need_statistics and not hold_automatic and logarithmic != self._range_scale
+        )
         if update_range:
             self.statistics_dirty = True
         copy_statistics = (
             window is not None
+            and not hold_automatic
             and read_statistics
             and self.statistics_dirty
             and not self.statistics_pending
@@ -678,11 +854,13 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             logarithmic,
             view.alpha,
             view.projection,
-            automatic,
-            None if automatic else mapping.value_range,
+            resolve_automatic,
+            None if resolve_automatic else mapping.value_range,
         )
         update_mapping = (
-            deposit or (automatic and update_range) or mapping_key != self._mapping_key
+            deposit
+            or (resolve_automatic and update_range)
+            or mapping_key != self._mapping_key
         )
         if update_mapping or update_range or copy_statistics:
             encoder = self.device.create_command_encoder()
@@ -690,7 +868,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             projection = (
                 camera.projection_matrix  # ty: ignore[invalid-attribute-access]
             )
-            params = np.zeros(28, np.float32)
+            params = np.zeros(32, np.float32)
             params[:16] = matrix.T.ravel()
             params[16:20] = (projection[0, 0], projection[1, 1], *size)
             lo, hi = mapping.value_range
@@ -703,7 +881,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             params[24:27] = (
                 self.weight_scale,
                 float(view.projection == "sum"),
-                float(automatic),
+                float(resolve_automatic),
             )
             self.extra_params(params, size)
             self.device.queue.write_buffer(self.uniform, 0, params)
@@ -711,6 +889,12 @@ class GPUProjection(ABC, Generic[ProjectionView]):
                 self.device.queue.write_buffer(self.stats, 0, _EMPTY_EXTREMA)
                 encoder.clear_buffer(self.distribution, _BOUNDS_BYTES)
             if deposit:
+                self.visible_blocks = self.block_bounds.visible(
+                    params[:16].reshape(4, 4).T,
+                    size,
+                    pixel_radius=max(self.minimum_pixel_radius, float(params[27]) / 2),
+                    projection_scale=np.abs(params[16:18]),
+                )
                 self.encode_deposition(encoder)
             if update_range:
                 for i, pipeline in enumerate(self.pipelines.ranges):
@@ -724,14 +908,11 @@ class GPUProjection(ABC, Generic[ProjectionView]):
                     compute.end()
                 self._range_scale = logarithmic
             if update_mapping:
-                self.draw_pass(
-                    encoder,
-                    self.output_view,
-                    self.pipelines.mapping,
-                    self.map_bind,
-                    3,
-                    1,
-                )
+                render = self.begin_draw_pass(encoder, self.output_view)
+                render.set_pipeline(self.pipelines.mapping)
+                render.set_bind_group(0, self.map_bind)
+                render.draw(3)
+                render.end()
                 self._mapping_key = mapping_key
         if copy_statistics:
             if self.statistics_buffer is None:
@@ -744,6 +925,8 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             )
         if update_mapping or update_range or copy_statistics:
             self.device.queue.submit([encoder.finish()])
+        if not hold_automatic:
+            self._bounds_key = bounds_key if resolve_automatic else None
         self.dirty = False
         self._camera_key = camera_key
         if copy_statistics:
@@ -756,7 +939,8 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             )
             self.statistics_dirty = False
         elif (
-            automatic
+            resolve_automatic
+            and not hold_automatic
             and read_statistics
             and not self.statistics_pending
             and not self.statistics_dirty
@@ -772,6 +956,9 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         ):
             histogram_widget.update()
         self._histogram_key = histogram_key
+        if hold_automatic and window is not None:
+            # An on-demand canvas needs a draw at the final pose to refresh Auto.
+            window.canvas.request_draw()
 
     def map_statistics(self, window: OverlayWindow, buffer: wgpu.GPUBuffer) -> None:
         """
@@ -790,6 +977,12 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         geometry = view.points.geometry
         mapping = view.mapping
         field = mapping.color_by, mapping.logarithmic, view.projection
+        camera_key = self._camera_key
+        allow_range_lock = self.allow_range_lock
+        update_automatic_range = (
+            not self.freeze_automatic_range
+            and mapping.color_by not in mapping.color_limits
+        )
         self.statistics_dirty = False
         self.statistics_pending = True
 
@@ -820,9 +1013,14 @@ class GPUProjection(ABC, Generic[ProjectionView]):
                 and view.mapping is mapping
                 and field == (mapping.color_by, mapping.logarithmic, view.projection)
             ):
-                automatic = mapping.color_by not in mapping.color_limits
+                automatic = (
+                    update_automatic_range
+                    and not self.freeze_automatic_range
+                    and self._camera_key == camera_key
+                    and mapping.color_by not in mapping.color_limits
+                )
                 previous = mapping.value_range
-                locked = self.apply_statistics(data, automatic)
+                locked = self.apply_statistics(data, automatic, allow_range_lock)
                 if (
                     locked or previous != mapping.value_range
                 ) and not window.read_pending:
@@ -840,7 +1038,9 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         # projection work. Let rendercanvas finish submitting the frame first.
         loop.add_task(receive, name="projected statistics readback")
 
-    def apply_statistics(self, data: memoryview, automatic: bool) -> bool:
+    def apply_statistics(
+        self, data: memoryview, automatic: bool, allow_range_lock: bool = True
+    ) -> bool:
         """
         Decode projected bounds and counts, and update the automatic range.
 
@@ -850,6 +1050,8 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             Packed projected bounds followed by histogram bins.
         automatic : bool
             Whether the current colour mapping uses automatic bounds.
+        allow_range_lock : bool, optional
+            Whether these statistics can set the initial fixed colour range.
 
         Returns
         -------
@@ -871,37 +1073,34 @@ class GPUProjection(ABC, Generic[ProjectionView]):
             self.auto_range = (1.0, 1.0) if mapping.logarithmic else (0.0, 0.0)
         if automatic:
             mapping.value_range = self.auto_range
-            return bool(bounds[2] > 0 and mapping.freeze_initial_range(name))
+            return bool(
+                allow_range_lock
+                and bounds[2] > 0
+                and mapping.freeze_initial_range(name)
+            )
         return False
 
     @staticmethod
-    def draw_pass(
+    def begin_draw_pass(
         encoder: wgpu.GPUCommandEncoder,
         target: wgpu.GPUTextureView | list[wgpu.GPUTextureView],
-        pipeline: wgpu.GPURenderPipeline,
-        binding: wgpu.GPUBindGroup,
-        vertices: int,
-        instances: int,
-    ) -> None:
+    ) -> wgpu.GPURenderPassEncoder:
         """
-        Encode a render pass with the given pipeline and draw counts.
+        Begin a render pass with cleared colour targets.
 
         Parameters
         ----------
         encoder : wgpu.GPUCommandEncoder
             Command encoder receiving the render commands.
-        target : GPUTextureView or list of GPUTextureView
-            Texture view receiving the render pass.
-        pipeline : wgpu.GPURenderPipeline
-            Render pipeline used by the pass.
-        binding : wgpu.GPUBindGroup
-            Bind group supplying shader resources.
-        vertices : int
-            Number of vertices to draw.
-        instances : int
-            Number of particle instances to draw.
+        target : wgpu.GPUTextureView or list[wgpu.GPUTextureView]
+            Texture views receiving the render pass.
+
+        Returns
+        -------
+        wgpu.GPURenderPassEncoder
+            Open render pass for the caller's draw commands.
         """
-        render = encoder.begin_render_pass(
+        return encoder.begin_render_pass(
             color_attachments=[
                 dict(
                     view=attachment,
@@ -915,16 +1114,13 @@ class GPUProjection(ABC, Generic[ProjectionView]):
                 )
             ]
         )
-        render.set_pipeline(pipeline)
-        render.set_bind_group(0, binding)
-        render.draw(vertices, instances)
-        render.end()
 
 
 class GPUSplats(GPUProjection["ParticleView"]):
     """Project gas kernels into two full-precision accumulation textures."""
 
     input_wgsl = _TEXTURE_INPUT_WGSL
+    minimum_pixel_radius = 2.0
 
     def __init__(self, view: ParticleView) -> None:
         """
@@ -936,18 +1132,46 @@ class GPUSplats(GPUProjection["ParticleView"]):
             Viewer supplying the gas geometry and scalar field.
         """
         require_sph_blending(view.renderer.device)
+        self.use_compute = (
+            view.experimental_sph_compute
+            and SPH_COMPUTE_FEATURE in view.renderer.device.features
+        )
         self.position_key: tuple | None = None
         self.particle_key: tuple | None = None
-        super().__init__(view)
+        self.particle_order: np.ndarray | None = None
+        self.adaptive_radius: AdaptiveSphRadius | None = None
+        self.near_radius: float | None = None
+        self.cutoff = np.array([0, 0, 0, -1], dtype=np.float32)
+        super().__init__(view, experimental_compute=self.use_compute)
 
-    def create_deposition_pipeline(self) -> wgpu.GPURenderPipeline:
-        """Compile the SPH splat pipeline."""
-        blend = dict(operation="add", src_factor="one", dst_factor="one")
-        return self.pipeline(
-            _SPLAT_WGSL,
-            ["r32float", "r32float"],
-            dict(color=blend, alpha=blend),
-            topology="triangle-strip",
+    def create_deposition_pipeline(self) -> SplatPipelines | HybridSplatPipelines:
+        """Compile the SPH deposition pipelines with shared accumulation targets."""
+        additive = dict(operation="add", src_factor="one", dst_factor="one")
+        blend = dict(color=additive, alpha=additive)
+        targets = ["r32float", "r32float"]
+        if self.use_compute:
+            module = self.device.create_shader_module(
+                code=_SPLAT_INPUT_WGSL + VISIBLE_PARTICLES_WGSL + SPH_COMPUTE_WGSL
+            )
+            return HybridSplatPipelines(
+                compute=self.device.create_compute_pipeline(
+                    layout="auto",
+                    compute=dict(module=module, entry_point="project_particles"),
+                ),
+                transfer=self.pipeline(_SPH_TRANSFER_WGSL, targets, None),
+                kernels=self.pipeline(
+                    _SPLAT_WGSL,
+                    targets,
+                    blend,
+                    topology="triangle-strip",
+                    vertex_entry="vs_wide",
+                ),
+            )
+        return SplatPipelines(
+            points=self.pipeline(_SUBPIXEL_WGSL, targets, blend, topology="point-list"),
+            kernels=self.pipeline(
+                _SPLAT_WGSL, targets, blend, topology="triangle-strip"
+            ),
         )
 
     def upload_particles(self) -> None:
@@ -977,13 +1201,26 @@ class GPUSplats(GPUProjection["ParticleView"]):
         # weighted mean. Accumulate in FP32 so faint coefficients survive.
         sizes = geometry.sizes.data
         if position_key != self.position_key:
+            xyz = geometry.positions.data
+            ordered_sizes = sizes
+            self.particle_order = None
+            if self.particle_count > PARTICLE_BLOCK_SIZE:
+                self.particle_order = spatial_order(xyz)
+                xyz = xyz[self.particle_order]
+                ordered_sizes = sizes[self.particle_order]
             positions = np.empty((len(values), 4), dtype=np.float32)
-            positions[:, :3] = geometry.positions.data
-            np.multiply(sizes, 0.5, out=positions[:, 3])
+            positions[:, :3] = xyz
+            np.multiply(ordered_sizes, 0.5, out=positions[:, 3])
+            self.block_bounds = ParticleBlocks.from_positions(
+                xyz, positions[:, 3], block_size=PARTICLE_BLOCK_SIZE
+            )
             self.position_buffer = self.device.create_buffer_with_data(
                 data=positions, usage=wgpu.BufferUsage.STORAGE
             )
+            if self.use_compute:
+                self.create_compute_block_buffer()
             self.position_key = position_key
+            self.adaptive_radius = None
         weights = sizes.astype(np.float64)
         weights *= 0.5
         np.square(weights, out=weights)
@@ -1002,19 +1239,47 @@ class GPUSplats(GPUProjection["ParticleView"]):
         # Multiply by the rounded FP32 denominator, matching accumulation.
         np.divide(values, self.value_scale, out=weights, where=valid)
         np.multiply(weights, coefficients[:, 1], out=coefficients[:, 0])
-        coefficients_buffer = self.device.create_buffer_with_data(
+        if self.particle_order is not None:
+            coefficients = coefficients[self.particle_order]
+        self.coefficient_buffer = self.device.create_buffer_with_data(
             data=coefficients, usage=wgpu.BufferUsage.STORAGE
         )
-        self.splat_bind = self.bind(
-            cast(wgpu.GPURenderPipeline, self.pipelines.deposition),
+        pipelines = cast(
+            SplatPipelines | HybridSplatPipelines, self.pipelines.deposition
+        )
+        resources = [
+            dict(buffer=self.uniform),
+            dict(buffer=self.position_buffer),
+            dict(buffer=self.coefficient_buffer),
+        ]
+        if isinstance(pipelines, HybridSplatPipelines):
+            if self.size is not None:
+                self.bind_compute(pipelines.compute)
+        else:
+            self.point_bind = self.bind(pipelines.points, resources)
+        self.splat_bind = self.bind(pipelines.kernels, resources)
+        self.particle_key = key
+        self.dirty = True
+
+    def bind_compute(self, pipeline: wgpu.GPUComputePipeline) -> None:
+        """
+        Bind the current particles and screen-sized buffers for compute deposition.
+
+        Parameters
+        ----------
+        pipeline : wgpu.GPUComputePipeline
+            Pipeline that deposits narrow kernels.
+        """
+        self.compute_bind = self.bind(
+            pipeline,
             [
                 dict(buffer=self.uniform),
                 dict(buffer=self.position_buffer),
-                dict(buffer=coefficients_buffer),
+                dict(buffer=self.coefficient_buffer),
+                dict(buffer=self.compute_sums),
+                dict(buffer=self.compute_block_buffer),
             ],
         )
-        self.particle_key = key
-        self.dirty = True
 
     def input_layout(self) -> dict:
         """
@@ -1071,6 +1336,17 @@ class GPUSplats(GPUProjection["ParticleView"]):
             numerator.create_view(),
             self.denominator.create_view(),
         ]
+        pipelines = self.pipelines.deposition
+        if isinstance(pipelines, HybridSplatPipelines):
+            self.compute_sums = self.device.create_buffer(
+                size=size[0] * size[1] * 8,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self.transfer_bind = self.bind(
+                pipelines.transfer,
+                [dict(buffer=self.uniform), dict(buffer=self.compute_sums)],
+            )
+            self.bind_compute(pipelines.compute)
         return numerator
 
     def encode_deposition(self, encoder: wgpu.GPUCommandEncoder) -> None:
@@ -1083,11 +1359,184 @@ class GPUSplats(GPUProjection["ParticleView"]):
             Command encoder receiving the render commands.
         """
         assert self.accumulation is not None
-        self.draw_pass(
-            encoder,
-            self.deposition_targets,
-            cast(wgpu.GPURenderPipeline, self.pipelines.deposition),
-            self.splat_bind,
-            4,
-            self.particle_count,
+        pipelines = cast(
+            SplatPipelines | HybridSplatPipelines, self.pipelines.deposition
         )
+        if isinstance(pipelines, HybridSplatPipelines):
+            self.encode_compute_deposition(encoder, pipelines)
+            return
+        render = self.begin_draw_pass(encoder, self.deposition_targets)
+        ranges = self.block_bounds.ranges(self.visible_blocks)
+        if ranges:
+            render.set_pipeline(pipelines.points)
+            render.set_bind_group(0, self.point_bind)
+            for start, count in ranges:
+                render.draw(count, first_vertex=start)
+        self.draw_kernels(render, pipelines.kernels)
+        render.end()
+
+    def encode_compute_deposition(
+        self, encoder: wgpu.GPUCommandEncoder, pipelines: HybridSplatPipelines
+    ) -> None:
+        """
+        Deposit narrow kernels in compute and rasterize the wider kernels.
+
+        Parameters
+        ----------
+        encoder : wgpu.GPUCommandEncoder
+            Command encoder receiving the deposition passes.
+        pipelines : HybridSplatPipelines
+            Compute, transfer and raster pipelines.
+        """
+        if not self.visible_blocks.any():
+            self.begin_draw_pass(encoder, self.deposition_targets).end()
+            return
+
+        encoder.clear_buffer(self.compute_sums)
+        compute = encoder.begin_compute_pass()
+        compute.set_pipeline(pipelines.compute)
+        compute.set_bind_group(0, self.compute_bind)
+        self.dispatch_visible_particles(compute)
+        compute.end()
+
+        render = self.begin_draw_pass(encoder, self.deposition_targets)
+        render.set_pipeline(pipelines.transfer)
+        render.set_bind_group(0, self.transfer_bind)
+        render.draw(3)
+        self.draw_kernels(render, pipelines.kernels)
+        render.end()
+
+    def accept_input(self) -> None:
+        """Restart idle SPH timing and schedule a draw."""
+        control = self.adaptive_radius
+        if (
+            control is not None
+            and self.view.sph_near_radius is None
+            and self.view.points.visible
+        ):
+            control.accept_input()
+            self.view.canvas.request_draw()
+
+    def tune_near_radius(self, now: float) -> None:
+        """
+        Adjust the default interactive SPH cutoff before rendering.
+
+        Parameters
+        ----------
+        now : float
+            Current frame start time from a monotonic clock, in seconds.
+        """
+        view = self.view
+        if (
+            view.window is None
+            or view.sph_near_radius is not None
+            or not view.points.visible
+        ):
+            self.adaptive_radius = None
+            self.allow_range_lock = True
+            return
+
+        width, height = view.renderer.physical_size
+        size = int(width), int(height)
+        if min(size) < 1:
+            self.adaptive_radius = None
+            return
+        if self.adaptive_radius is None or size != self.size:
+            self.adaptive_radius = AdaptiveSphRadius(
+                ramp=FrameTimeRamp(settings=view.sph_ramp)
+            )
+        control = self.adaptive_radius
+        camera = view.camera
+        camera.set_view_size(*view.renderer.logical_size)
+        matrix = camera.camera_matrix  # ty: ignore[invalid-attribute-access]
+        key = matrix.tobytes()
+        previous_key, previous_fraction = control.camera_key, control.fraction
+        input_pending = control.input_pending
+        refine = control.update(now, key, displayed_radius=self.near_radius)
+        if input_pending and key == previous_key and refine:
+            # Measure the current radius again after same-pose input clears
+            # the previous idle timing sample.
+            self.dirty = True
+        if self.dirty or key != previous_key or control.fraction != previous_fraction:
+            selection = view.selection
+            radius = control.radius(
+                camera.world.position, selection["lower"], selection["upper"]
+            )
+            if radius != self.near_radius:
+                self.near_radius = radius
+                self.dirty = True
+        # The legacy idle path sets default limits from its full projection.
+        self.allow_range_lock = (
+            not control.legacy_idle_refinement or self.near_radius is None
+        )
+        if refine:
+            if self.dirty or key != self._camera_key or size != self.size:
+                # The next scheduled draw starts after this one is presented.
+                control.idle.frame_start = now
+            view.canvas.request_draw()
+
+    def extra_params(self, params: np.ndarray, size: tuple[int, int]) -> None:
+        """
+        Upload the camera centre and squared physical SPH cutoff.
+
+        Parameters
+        ----------
+        params : np.ndarray
+            Uniform array updated in place.
+        size : tuple[int, int]
+            Projection width and height in render pixels.
+        """
+        radius = (
+            self.near_radius
+            if self.adaptive_radius is not None
+            else self.view.sph_near_radius
+        )
+        if radius is None:
+            self.cutoff[3] = -1
+        else:
+            self.cutoff[:3] = self.view.camera.world.position
+            self.cutoff[3] = min(radius * radius, np.finfo(np.float32).max)
+        params[28:32] = self.cutoff
+
+    def kernel_ranges(self) -> list[tuple[int, int]]:
+        """
+        Find visible particle ranges that can contain near kernels.
+
+        Returns
+        -------
+        list of tuple of int
+            First instance and number of particles in each quad draw.
+        """
+        radius_squared = float(self.cutoff[3])
+        if radius_squared < 0:
+            return self.block_bounds.ranges(self.visible_blocks)
+        if radius_squared == 0 or not self.visible_blocks.any():
+            return []
+
+        camera = self.cutoff[:3].astype(np.float64)
+        # Account for FP32 rounding of shader subtraction, dot product and radius.
+        limit = radius_squared * (1 + 8 * float(np.finfo(np.float32).eps))
+        lower, upper = self.block_bounds.lower, self.block_bounds.upper
+        nearest = np.maximum(np.maximum(lower - camera, camera - upper), 0)
+        near_blocks = np.einsum("ij,ij->i", nearest, nearest) <= limit
+        return self.block_bounds.ranges(self.visible_blocks & near_blocks)
+
+    def draw_kernels(
+        self, render: wgpu.GPURenderPassEncoder, pipeline: wgpu.GPURenderPipeline
+    ) -> None:
+        """
+        Draw Wendland quads for the ranges that can contain near particles.
+
+        Parameters
+        ----------
+        render : wgpu.GPURenderPassEncoder
+            Accumulation pass with the point contributions already encoded.
+        pipeline : wgpu.GPURenderPipeline
+            Pipeline for full Wendland splats.
+        """
+        ranges = self.kernel_ranges()
+        if ranges:
+            render.set_pipeline(pipeline)
+            render.set_bind_group(0, self.splat_bind)
+            for start, count in ranges:
+                render.draw(4, count, first_instance=start)

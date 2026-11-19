@@ -100,6 +100,8 @@ def render_arrays(
         if particle_type == "gas"
         else None
     )
+    if smoothing_lengths is None and particle_type == "gas":
+        smoothing_lengths = getattr(particles, "kernel_lengths", None)
     if smoothing_lengths is None:
         return positions, None
     with np.errstate(over="ignore", under="ignore"):
