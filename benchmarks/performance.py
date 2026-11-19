@@ -1,0 +1,211 @@
+"""Measure particle preparation, cube scatter and offscreen WebGPU rendering."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from importlib.util import find_spec
+from statistics import median
+from time import perf_counter
+from types import SimpleNamespace
+from typing import cast
+
+import numpy as np
+import wgpu
+from rendercanvas.offscreen import RenderCanvas
+from swiftsimio import SWIFTDataset, cosmo_array
+
+from swiftvis import visualize
+from swiftvis.data import render_arrays
+from swiftvis.viewer import ParticleView
+
+
+def measure(name: str, action: Callable[[], object], repeats: int) -> None:
+    """
+    Warm up and print the median elapsed time for one action.
+
+    Parameters
+    ----------
+    name : str
+        Benchmark label.
+    action : Callable
+        Operation to time, including synchronization if needed.
+    repeats : int
+        Number of measured samples.
+    """
+    action()
+    samples = []
+    for _ in range(repeats):
+        start = perf_counter()
+        action()
+        samples.append(perf_counter() - start)
+    print(f"{name:<38} {1e3 * median(samples):8.2f} ms", flush=True)
+
+
+def dataset(count: int, seed: int) -> SWIFTDataset:
+    """
+    Build a reproducible synthetic halo centred near the origin.
+
+    Parameters
+    ----------
+    count : int
+        Number of particles.
+    seed : int
+        Random generator seed.
+
+    Returns
+    -------
+    SWIFTDataset
+        Synthetic source exposing the SWIFT particle group interface.
+    """
+    rng = np.random.default_rng(seed)
+    return cast(
+        SWIFTDataset,
+        SimpleNamespace(
+            gas=SimpleNamespace(
+                coordinates=cosmo_array(
+                    0.05 * rng.standard_normal((count, 3)),
+                    "Mpc",
+                    comoving=True,
+                    scale_factor=0.8,
+                    scale_exponent=1,
+                ),
+                smoothing_lengths=cosmo_array(
+                    rng.uniform(0.02, 0.6, count),
+                    "kpc",
+                    comoving=True,
+                    scale_factor=0.8,
+                    scale_exponent=1,
+                ),
+                masses=rng.uniform(0.2, 7, count),
+                temperatures=rng.lognormal(2, 1, count),
+            )
+        ),
+    )
+
+
+def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
+    """
+    Time startup, controls and complete moving-camera frames on a WebGPU adapter.
+
+    Parameters
+    ----------
+    source : SWIFTDataset
+        Synthetic particle source.
+    repeats : int
+        Number of measured samples per operation.
+    """
+    adapters = wgpu.gpu.enumerate_adapters_sync()
+    if not adapters:
+        print("GPU benchmarks skipped (no WebGPU adapter).")
+        return
+    sph = any("float32-blendable" in adapter.features for adapter in adapters)
+    if sph:
+        wgpu.preconfigure_default_device(
+            "swiftvis-performance", preferred_features={"float32-blendable"}
+        )
+    else:
+        print("SPH benchmarks skipped (adapter lacks float32-blendable).")
+        source = cast(
+            SWIFTDataset,
+            SimpleNamespace(
+                gas=SimpleNamespace(coordinates=getattr(source, "gas").coordinates)
+            ),
+        )
+    kwargs = dict(start_loop=False, grid=False, render_scale=1.0)
+
+    def open_view() -> tuple[ParticleView, RenderCanvas]:
+        """
+        Open a 1024 by 768 offscreen viewer without drawing a frame.
+
+        Returns
+        -------
+        tuple
+            Viewer and its canvas.
+        """
+        canvas = RenderCanvas(size=(1024, 768))
+        return visualize(source, canvas=canvas, **kwargs), canvas
+
+    def create_view() -> None:
+        """Create and close an offscreen viewer."""
+        view, _ = open_view()
+        view.close()
+
+    measure("Viewer creation (warm device)", create_view, repeats)
+    view, canvas = open_view()
+    print(f"GPU: {view.renderer.device.adapter.info['device']}", flush=True)
+    try:
+        canvas.draw()
+
+        def move_and_draw() -> None:
+            """Move the camera, draw, and complete the offscreen image readback."""
+            view.camera.local.x += 0.02
+            canvas.draw()
+
+        if sph:
+            for label, bounds in (("fixed", (1.0, 100.0)), ("auto", None)):
+                view.set_colors(color_limits=bounds)
+                measure(f"SPH frame, {label} limits", move_and_draw, repeats)
+
+            def recolor() -> None:
+                """Alternate the current scalar field's colormap."""
+                view.set_colors(cmap="magma" if view.cmap == "viridis" else "viridis")
+
+            def change_field() -> None:
+                """Switch between two cached scalar fields."""
+                view.set_colors(
+                    color_by="masses"
+                    if view.color_by == "temperatures"
+                    else "temperatures"
+                )
+
+            measure("Change SPH palette", recolor, repeats)
+            change_field()
+            measure("Switch cached SPH quantity", change_field, repeats)
+            view.set_dot_mode(True)
+        for label, bounds in (("fixed", (0.1, 100.0)), ("auto", None)):
+            view.set_colors(color_limits=bounds)
+            measure(f"Point frame, {label} limits", move_and_draw, repeats)
+        measure("Point frame, stationary camera", canvas.draw, repeats)
+    finally:
+        view.close()
+
+
+def main() -> None:
+    """Run the synthetic benchmarks using command-line sample sizes."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--particles", type=int, default=1_000_000)
+    parser.add_argument("--repeats", type=int, default=9)
+    parser.add_argument("--cpu-only", action="store_true")
+    args = parser.parse_args()
+    if min(args.particles, args.repeats) < 1:
+        parser.error("particle count and repeats must be positive")
+    source = dataset(args.particles, 42)
+    print(f"{args.particles:,} particles, {args.repeats} measured iterations")
+    measure(
+        "Physical geometry preparation",
+        lambda: render_arrays(source, "gas", 3.794734),
+        args.repeats,
+    )
+    if find_spec("PySide6") is None:
+        print("Cube scatter benchmarks skipped (PySide6 is unavailable).")
+    else:
+        from swiftvis.scatter import scatter_data
+
+        positions, _ = render_arrays(source, "gas", 3.794734)
+        gas = getattr(source, "gas")
+        for half_width in (5.0, 500.0):
+            bounds = np.full(3, -half_width), np.full(3, half_width)
+            measure(
+                f"Cube scatter (half-width {half_width:g} kpc)",
+                lambda: scatter_data(
+                    positions, bounds, gas.masses, gas.temperatures, True, True
+                ),
+                args.repeats,
+            )
+    if not args.cpu_only:
+        benchmark_view(source, args.repeats)
+
+
+if __name__ == "__main__":
+    main()

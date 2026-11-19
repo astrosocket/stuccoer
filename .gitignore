@@ -1,0 +1,30 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+/venv/
+
+# Packaging and dependency locks
+/build/
+/dist/
+*.egg-info/
+/uv.lock
+/poetry.lock
+/pdm.lock
+/Pipfile.lock
+/pylock.toml
+/pylock.*.toml
+
+# Test, lint, and coverage artifacts
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/htmlcov/
+
+# Local configuration and macOS metadata
+/.env
+.DS_Store
+
+# Local snapshot used by the README examples
+/snapshot.hdf5

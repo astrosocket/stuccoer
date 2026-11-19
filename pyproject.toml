@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swiftvis"
+version = "0.1.0"
+description = "Interactive particle visualization alongside swiftsimio and SWIFTGalaxy"
+readme = "README.md"
+requires-python = ">=3.11.1"
+dependencies = ["swiftsimio>=12.4", "numpy>=2.1", "matplotlib>=3.10", "pygfx==0.17.0", "rendercanvas==2.7.2", "wgpu>=0.31,<0.33"]
+
+[project.optional-dependencies]
+qt = ["PySide6>=6.8", "uharfbuzz==0.55.0"]
+flamingo = ["swiftgalaxy>=3", "hdfstream", "PySide6>=6.8", "uharfbuzz==0.55.0"]
+dev = ["pytest", "ruff", "numpydoc", "ty"]
+test = ["pytest", "swiftgalaxy>=3", "hdfstream", "PySide6>=6.8", "uharfbuzz==0.55.0"]
+
+[project.scripts]
+swiftvis = "swiftvis.cli.main:run"
+
+[tool.setuptools.packages.find]
+include = ["swiftvis", "swiftvis.*"]
+
+[tool.ruff]
+line-length = 88
+indent-width = 4
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "D", "ANN"]
+ignore = []
+fixable = ["ALL"]
+unfixable = []
+dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.flake8-annotations]
+allow-star-arg-any = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+docstring-code-format = false
+docstring-code-line-length = "dynamic"
+
+[tool.numpydoc_validation]
+checks = [
+    "GL01", "GL02", "GL03", "GL05", "GL06", "GL07", "GL08", "GL10",
+    "SS01", "SS02", "SS03", "SS04", "SS05", "PR01", "PR02", "PR03",
+    "PR04", "PR05", "PR06", "PR07", "PR08", "PR09", "PR10",
+    "RT02", "RT03", "RT04", "RT05", "SA02", "SA03", "SS06",
+]
+exclude = ['\.__init__$', '\.test_']
