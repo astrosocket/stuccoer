@@ -664,8 +664,7 @@ class ParticleView:
             alpha_mode = "add" if blend_mode is GridBlendMode.ADDITIVE else "blend"
             material.alpha_mode = alpha_mode  # ty: ignore[invalid-assignment]
         if self.window is not None:
-            selector = self.window.grid_blend_mode
-            selector.setCurrentIndex(selector.findData(blend_mode.value))
+            self.window.show_grid_status(blend_mode)
         self.canvas.request_draw()
 
     def ensure_point_density(self, name: str, points: gfx.Points) -> PointDensity:

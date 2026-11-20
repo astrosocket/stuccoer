@@ -279,12 +279,12 @@ class CubeTool:
     @property
     def depth(self) -> float:
         """
-        Return the forward placement distance in physical kpc.
+        Return the camera-forward depth of the cube centre or next placement.
 
         Returns
         -------
         float
-            The forward placement distance in physical kpc.
+            Centre depth from the camera in physical kpc.
         """
         if self.centre is None:
             return self.placement_depth
@@ -295,29 +295,32 @@ class CubeTool:
 
     def set_depth(self, depth: float) -> None:
         """
-        Set forward distance from the camera, preserving projected centre.
+        Set the cube centre's depth while preserving its screen position.
 
         Parameters
         ----------
         depth : float
-            Positive forward distance from the camera in physical kpc.
+            Positive camera-forward depth of the centre in physical kpc.
+            Sets the next placement depth when no cube is active.
         """
         if not np.isfinite(depth) or depth <= 0:
             raise ValueError("Cube depth must be finite and positive")
+        depth = float(depth)
         centre, side_length = self.centre, self.side_length
         if centre is None or side_length is None:
-            self.placement_depth = float(depth)
+            self.placement_depth = depth
             self.notify()
             return
         camera = self.view_camera()
-        depth = max(float(depth), max(camera.near, 0) + side_length)
         current = self.depth
-        normal = -camera.world.matrix[:3, 2]
         if camera.fov > 0 and current > 0:
-            direction = (centre - camera.world.position) / current
+            position = camera.world.position
+            direction = (centre - position) / current
+            centre = position + direction * depth
         else:
-            direction = normal
-        self.set_cube(centre + direction * (depth - current), side_length)
+            normal = -camera.world.matrix[:3, 2]
+            centre = centre + normal * (depth - current)
+        self.set_cube(centre, side_length)
         self.placement_depth = depth
 
     @property
@@ -457,7 +460,7 @@ class CubeTool:
         normal: np.ndarray,
     ) -> np.ndarray | None:
         """
-        Intersect a screen ray with the specified world plane.
+        Intersect a screen ray with a world plane in front of the camera.
 
         Parameters
         ----------
@@ -481,9 +484,12 @@ class CubeTool:
         if abs(denominator) < np.linalg.norm(direction) * 1e-10:
             return None
         distance = np.dot(plane_point - near, normal) / denominator
-        if distance < 0:
+        point = near + distance * direction
+        # A cube centre can be in front of the camera and inside the near clip.
+        camera = self.view.camera
+        if np.dot(point - camera.world.position, -camera.world.matrix[:3, 2]) <= 0:
             return None
-        return near + distance * direction
+        return point
 
     def body_distance(self, xy: tuple[float, float] | np.ndarray) -> float | None:
         """
@@ -557,7 +563,8 @@ class CubeTool:
         camera = self.view_camera()
         normal = -camera.world.matrix[:3, 2]
         plane_point = None
-        mode = "resize"
+        mode = "place"
+        resize = None
         if picked is not None:
             previous = picked.centre.copy(), picked.side_length
             corners = picked.centre + self.corners * picked.side_length
@@ -565,12 +572,22 @@ class CubeTool:
             distances = np.sum((projected - xy) ** 2, axis=1)
             distances[~valid] = np.inf
             nearest = np.argmin(distances)
-            centre_screen, centre_valid = self.project(np.array([self.centre]))
-            on_centre = centre_valid[0] and np.linalg.norm(centre_screen[0] - xy) <= 7
-            on_corner = distances[nearest] <= 7**2 and not on_centre
+            centre_screen, _ = self.project(picked.centre[None, :])
+            centre_distance = np.sum((centre_screen[0] - xy) ** 2)
+            on_corner = (
+                distances[nearest] <= 7**2 and distances[nearest] < centre_distance
+            )
             if on_corner:
                 plane_point = corners[nearest]
-            if self.body_distance(xy) is not None and not on_corner:
+                mode = "resize"
+                radial = projected[nearest] - centre_screen[0]
+                clip_w = camera.camera_matrix[3]  # ty: ignore[invalid-attribute-access]
+                resize = (
+                    radial / np.dot(radial, radial),
+                    clip_w[:3] @ picked.centre + clip_w[3],
+                    clip_w[:3] @ plane_point + clip_w[3],
+                )
+            elif self.body_distance(xy) is not None:
                 plane_point = self.centre
                 mode = "move"
             if plane_point is not None and "alt" in [
@@ -579,7 +596,9 @@ class CubeTool:
                 plane_point = self.centre
                 mode = "depth"
         if plane_point is None:
-            depth = max(self.depth, max(camera.near, 0) + self.default_size)
+            depth = self.depth
+            if depth <= 0:
+                depth = self.placement_depth
             self.placement_depth = depth
             plane_point = camera.world.position + normal * depth
             centre = self.intersection(xy, plane_point, normal)
@@ -606,6 +625,7 @@ class CubeTool:
             previous_active=previous_active,
             pointer_id=event.pointer_id,
             mode=mode,
+            resize=resize,
             anchor=anchor,
             centre=centre.copy(),
             size=self.side_length,
@@ -633,10 +653,24 @@ class CubeTool:
         if drag is None or event.pointer_id != drag["pointer_id"]:
             return
         xy = np.array([event.x, event.y], dtype=float)
-        if not drag["moved"] and np.linalg.norm(xy - drag["start"]) < 3:
-            return  # A plain click still leaves a visible default-sized cube.
+        displacement = xy - drag["start"]
+        mode = drag["mode"]
+        if not drag["moved"]:
+            distance = np.linalg.norm(displacement)
+            if distance == 0 or (mode != "resize" and distance < 3):
+                return  # A plain click still leaves a visible default-sized cube.
         drag["moved"] = True
-        if drag["mode"] == "depth":
+        if mode == "resize":
+            axis, centre_w, corner_w = drag["resize"]
+            # Use pointer displacement so a grab off the marker centre does not jump.
+            fraction = max(1 + np.dot(displacement, axis), 0)
+            # Undo the perspective divide along the line from centre to corner.
+            denominator = corner_w + fraction * (centre_w - corner_w)
+            if denominator * centre_w > 0:
+                size = drag["size"] * fraction * centre_w / denominator
+                self.set_cube(drag["centre"], max(size, self.minimum_size))
+            return
+        if mode == "depth":
             depth = (
                 drag["depth"] + (drag["start"][1] - xy[1]) * drag["units_per_pixel"] * 3
             )
@@ -646,7 +680,7 @@ class CubeTool:
             return
         point = self.intersection(xy, drag["plane"], drag["normal"])
         if point is not None:
-            if drag["mode"] == "move":
+            if mode == "move":
                 self.set_cube(drag["centre"] + point - drag["anchor"], drag["size"])
             else:
                 side = max(

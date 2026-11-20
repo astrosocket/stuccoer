@@ -17,7 +17,7 @@ pytestmark = pytest.mark.usefixtures("sph_device", "headless_qt")
 @pytest.mark.parametrize("debug", [False, True])
 def test_native_debug_overlay(monkeypatch: pytest.MonkeyPatch, debug: bool) -> None:
     """
-    Toggle diagnostics with F3 and report the rendered layers after culling.
+    Toggle diagnostics with F3 and report culling and camera position.
 
     Parameters
     ----------
@@ -47,13 +47,16 @@ def test_native_debug_overlay(monkeypatch: pytest.MonkeyPatch, debug: bool) -> N
         window.application.processEvents()
         panel, label = window.debug_panel, window.debug_readout
         assert panel.isVisible() == debug
-        assert panel.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         if not debug:
             QTest.keyClick(window.canvas, Qt.Key.Key_F3)
             assert panel.isVisible()
         view.canvas.force_draw()
         assert "10 kpc" in label.text()
         assert "2 / 2" in label.text()
+        x, y, z = view.camera.world.position
+        assert f"X {x:.6g} kpc" in label.text()
+        assert f"Y {y:.6g} kpc" in label.text()
+        assert f"Z {z:.6g} kpc" in label.text()
 
         view.set_layer("stars", True, positions=np.zeros((1, 3), dtype=np.float32))
         now += 0.25
@@ -61,23 +64,32 @@ def test_native_debug_overlay(monkeypatch: pytest.MonkeyPatch, debug: bool) -> N
         assert "4.0 FPS  (250.0 ms)" in label.text()
         assert "3 / 3" in label.text()
 
-        view.camera.local.x += 1000
+        view.camera.local.position = (1000.25, -125.5, 2.125)
         view.set_sph_near_radius(0)
         now += 0.25
         view.canvas.force_draw()
         assert " 0 kpc" in label.text()
         assert "0 / 3" in label.text()
+        assert "X 1000.25 kpc" in label.text()
+        assert "Y -125.5 kpc" in label.text()
+        assert "Z 2.125 kpc" in label.text()
 
         view.set_gas_visible(False)
         window.resize(window.width() + 100, window.height())
         window.application.processEvents()
         now += 0.25
         view.canvas.force_draw()
-        assert "kpc" not in label.text()
+        assert "SPH cull radius      —" in label.text()
         assert "0 / 1" in label.text()
         width, height = view.renderer.physical_size
         assert f"{int(width)} × {int(height)} px" in label.text()
         assert panel.y() == window.canvas.width() - panel.geometry().right() - 1 == 16
+
+        resolution = window.resolution
+        assert resolution.currentText() == "20%"
+        QTest.keyClick(resolution, Qt.Key.Key_Home)
+        assert resolution.currentText() == "25%"
+        assert view.renderer.pixel_scale == 0.25
 
         QTest.keyClick(window.canvas, Qt.Key.Key_F3)
         assert panel.isHidden()

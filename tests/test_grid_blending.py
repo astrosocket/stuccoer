@@ -1,4 +1,4 @@
-"""Check grid compositing and the native grid selector."""
+"""Check grid compositing and the native grid shortcut."""
 
 from collections.abc import Callable
 
@@ -43,9 +43,9 @@ def test_grid_compositing(offscreen_view: Callable[..., ParticleView]) -> None:
     np.testing.assert_array_equal(draw_frame(view)[..., :3], off)
 
 
-def test_native_grid_selector(gpu_device, headless_qt) -> None:
+def test_native_grid_shortcut(gpu_device, headless_qt) -> None:
     """
-    Apply native selections and synchronize programmatic grid updates.
+    Toggle the grid with F2 and report its mode in the debug panel.
 
     Parameters
     ----------
@@ -54,19 +54,35 @@ def test_native_grid_selector(gpu_device, headless_qt) -> None:
     headless_qt : None
         Fixture selecting Qt's offscreen platform.
     """
-    view = visualize(point_data(), particle_type="stars", start_loop=False)
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QComboBox
+
+    view = visualize(point_data(), particle_type="stars", start_loop=False, debug=True)
     window = view.window
     assert window is not None
     view.canvas.set_update_mode("manual")
     try:
-        selector = window.grid_blend_mode
-        assert selector.currentText() == "Additive"
+        window.activateWindow()
+        window.application.processEvents()
+        status = window.debug_grid_status
+        assert status.isVisible()
+        assert window.findChild(QComboBox, "grid_blend_mode") is None
         assert view.grid_blend_mode is GridBlendMode.ADDITIVE
-        selector.setCurrentIndex(selector.findText("Normal"))
-        assert view.grid_blend_mode is GridBlendMode.NORMAL
-        view.set_grid_blend_mode("off")
-        assert selector.currentText() == "Off"
+        assert status.text().split() == ["Grid", "(F2)", "Additive"]
+
+        QTest.keyClick(window.canvas, Qt.Key.Key_F2)
+        assert view.grid_blend_mode is GridBlendMode.OFF
         assert not view.grid.visible
+        assert status.text().split()[-1] == "Off"
+
+        QTest.keyClick(window.canvas, Qt.Key.Key_F2)
+        assert view.grid_blend_mode is GridBlendMode.ADDITIVE
+        assert view.grid.visible
+        assert status.text().split()[-1] == "Additive"
+
+        view.set_grid_blend_mode("normal")
+        assert status.text().split()[-1] == "Normal"
     finally:
         view.close()
         window.application.processEvents()

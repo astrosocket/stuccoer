@@ -80,11 +80,17 @@ def test_drag_places_visible_world_cube_without_turning_camera(
 
 
 @pytest.mark.parametrize("orthographic", [False, True])
+@pytest.mark.parametrize(
+    ("initial_size", "target_size"), [(1, 0.4), (1, 1.5), (0.075, 0.025)]
+)
 def test_corner_resize_preserves_world_centre(
-    offscreen_view: Callable[..., ParticleView], orthographic: bool
+    offscreen_view: Callable[..., ParticleView],
+    orthographic: bool,
+    initial_size: float,
+    target_size: float,
 ) -> None:
     """
-    Resize around the cube centre after rotating either camera type.
+    Drag a corner inward or outward around the cube centre.
 
     Parameters
     ----------
@@ -92,6 +98,10 @@ def test_corner_resize_preserves_world_centre(
         Factory for a viewer with a test-owned canvas.
     orthographic : bool
         Whether to switch to orthographic projection.
+    initial_size : float
+        Starting cube side length in physical kpc.
+    target_size : float
+        Desired cube side length in physical kpc.
     """
     view = offscreen_view(point_data("gas"))
     if orthographic:
@@ -99,17 +109,21 @@ def test_corner_resize_preserves_world_centre(
     view.controller.rotate((0.2, -0.1), (0, 0, 128, 96))
     tool = view.cube_tool
     centre = np.zeros(3)
-    tool.add_cube(centre, 1)
-    screen, valid = tool.project(centre + tool.corners)
+    tool.add_cube(centre, initial_size)
+    screen, valid = tool.project(centre + tool.corners * initial_size)
     centre_screen, _ = tool.project(centre[None, :])
-    index = int(np.argmax(np.linalg.norm(screen - centre_screen, axis=1)))
+    directions = screen - centre_screen[0]
+    distances = np.linalg.norm(directions, axis=1)
+    index = int(np.argmax(distances))
     assert valid[index]
-    start = screen[index]
-    finish = start + (start - centre_screen[0]) * 0.5
+    offset = directions[index] / distances[index]
+    start = screen[index] + offset
+    target, _ = tool.project((centre + tool.corners[index] * target_size)[None, :])
+    finish = target[0] + offset
     pointer(view, "pointer_down", start)
     pointer(view, "pointer_move", finish)
     pointer(view, "pointer_up", finish)
-    assert tool.side_length is not None and tool.side_length > 1
+    assert tool.side_length == pytest.approx(target_size)
     np.testing.assert_array_equal(tool.centre, centre)
 
 
@@ -142,3 +156,45 @@ def test_cancelling_and_deleting_a_cube_preserves_previous_selection(
     )
     assert tool.boxes == [first]
     assert tool.active_box is first and first.color == color
+
+
+@pytest.mark.parametrize("orthographic", [False, True])
+def test_requested_cube_depth_sets_the_centre(
+    offscreen_view: Callable[..., ParticleView], orthographic: bool
+) -> None:
+    """
+    Use the requested centre depth even inside the camera's near clip plane.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    orthographic : bool
+        Whether to use orthographic projection.
+    """
+    view = offscreen_view(point_data("gas"), near_clip=0.25)
+    if orthographic:
+        view.camera.fov = 0
+    tool = view.cube_tool
+    xy = (80, 60)
+    pointer(view, "pointer_down", xy)
+    pointer(view, "pointer_up", xy)
+
+    depth = 0.125
+    tool.set_depth(depth)
+    assert tool.depth == pytest.approx(depth)
+    assert tool.side_length == tool.default_size
+    centre = tool.centre
+    assert centre is not None
+    screen, _ = tool.project(centre[None, :])
+    np.testing.assert_allclose(screen[0], xy)
+
+    tool.clear()
+    tool.set_depth(depth / 2)
+    pointer(view, "pointer_down", xy)
+    pointer(view, "pointer_up", xy)
+    assert tool.depth == pytest.approx(depth / 2)
+    centre = tool.centre
+    assert centre is not None
+    screen, _ = tool.project(centre[None, :])
+    np.testing.assert_allclose(screen[0], xy)

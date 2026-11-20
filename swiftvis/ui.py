@@ -23,6 +23,7 @@ from .ui_actions import ReadResult, ReadTask
 from .viewer import GridBlendMode, sph_fields
 
 ReadValue = TypeVar("ReadValue")
+DEBUG_LABEL_WIDTH = 21
 VIEWER_INPUT_EVENTS = frozenset(
     {
         QtCore.QEvent.Type.KeyPress,
@@ -742,18 +743,21 @@ class HaloBar(_Panel):
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         """
-        Paint the cached control artwork.
+        Paint the background as the controls come into view.
 
         Parameters
         ----------
         event : QtGui.QPaintEvent
             Event supplied by the rendering or window system.
         """
+        if self.control is None or self.control.isHidden():
+            return
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QtGui.QColor(12, 17, 25, 230))
+        painter.setBrush(QtGui.QColor(12, 17, 25, round(230 * self.reveal)))
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(QtCore.QRectF(0.5, 0.5, self.width() - 1, 43), 8, 8)
+        height = min(43, self.height() - 1)
+        painter.drawRoundedRect(QtCore.QRectF(0.5, 0.5, self.width() - 1, height), 8, 8)
 
 
 class _PointColormapCombo(QtWidgets.QComboBox):
@@ -906,11 +910,12 @@ class PointSizeControl(HaloMassControl):
         map_width = 128 if hasattr(self, "colormap") else 0
         gap = 8 if map_width else 0
         slider_width = max(0, self.width() - 16 - dots_width - map_width - gap)
-        self.slider.setGeometry(8, 7, slider_width, 28)
+        y = (self.height() - 28) // 2
+        self.slider.setGeometry(8, y, slider_width, 28)
         if map_width:
-            self.colormap.setGeometry(8 + slider_width + gap, 8, map_width, 26)
+            self.colormap.setGeometry(8 + slider_width + gap, y + 1, map_width, 26)
         if dots_width:
-            self.mode_button.setGeometry(max(0, self.width() - 56), 8, 48, 26)
+            self.mode_button.setGeometry(max(0, self.width() - 56), y + 1, 48, 26)
         self.position_readout()
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
@@ -972,7 +977,7 @@ class PointLayerBar(HaloBar):
         self.setStyleSheet(
             f"QFrame#{self.objectName()} {{ background: transparent; border: none; }}"
         )
-        self.setFixedSize(92, 44)
+        self.setFixedSize(92, 36)
 
     def attach(self, toggle: QtWidgets.QCheckBox, control: HaloMassControl) -> None:
         """
@@ -997,6 +1002,7 @@ class PointLayerBar(HaloBar):
         assert parent is not None
         control.label.setParent(parent.parentWidget())
         control.label.hide()
+        control.setFixedHeight(self.height())
         super().attach(toggle, control)
         if isinstance(control, PointSizeControl):
             control.colormap.popup_changed.connect(lambda _open: self.update_reveal())
@@ -1004,9 +1010,11 @@ class PointLayerBar(HaloBar):
     def layout_control(self) -> None:
         """Lay out the point layer controls inside the bar."""
         if self.toggle is not None and self.control is not None:
-            self.toggle.move(2, 2)
+            self.toggle.move(2, (self.height() - self.toggle.height()) // 2)
             start = self.toggle.width() + 4
-            self.control.setGeometry(start, 0, max(0, self.width() - start), 80)
+            self.control.setGeometry(
+                start, 0, max(0, self.width() - start), self.height()
+            )
             self.control.setVisible(self.reveal > 0.15)
             self.update_opacity()
             self.control.position_readout()
@@ -1022,7 +1030,7 @@ class PointLayerBar(HaloBar):
         """
         self.reveal = float(value)
         base = self.toggle.width() + 4 if self.toggle is not None else 92
-        self.setFixedSize(base + round(330 * self.reveal), 44)
+        self.setFixedWidth(base + round(330 * self.reveal))
         self.layout_control()
         self.update()
         self.reposition()
@@ -1247,10 +1255,6 @@ class OverlayWindow(QtWidgets.QWidget):
         )
         layout.addWidget(self.canvas)
         self.subtitle = QtWidgets.QLabel()
-        self.resolution = QtWidgets.QComboBox()
-        self.resolution.setObjectName("render_resolution")
-        for percent in (25, 50, 75, 100):
-            self.resolution.addItem(f"{percent}%", percent / 100)
         self.quantity = QtWidgets.QComboBox()
         self.quantity.setObjectName("gas_quantity")
         self._quantity_fields: tuple[str, ...] = ()
@@ -1289,10 +1293,13 @@ class OverlayWindow(QtWidgets.QWidget):
         self.progress.hide()
         self.cube_depth = QtWidgets.QDoubleSpinBox()
         self.cube_depth.setObjectName("cube_depth")
-        self.cube_depth.setRange(0.000001, 1e12)
         self.cube_depth.setDecimals(6)
+        self.cube_depth.setRange(0.000001, 1e12)
         self.cube_depth.setSuffix(" kpc")
         self.cube_depth.setKeyboardTracking(False)
+        self.cube_depth.setToolTip(
+            "Distance along the camera’s view to the cube centre"
+        )
         self.cube_position = QtWidgets.QLabel("Click to place a cube")
         self.cube_position.setWordWrap(True)
         # rendercanvas enables text composition by default. On macOS this can
@@ -1310,42 +1317,53 @@ class OverlayWindow(QtWidgets.QWidget):
         self.scope_pill.hide()
         self._overlays.append(self.scope_pill)
         self.scope_pill.selected.connect(self.select_scope)
-        self.top_left, left = self.create_panel("resolution_overlay")
-        left.setDirection(QtWidgets.QBoxLayout.Direction.LeftToRight)
-        self.resolution.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
-        )
-        self.resolution.setAccessibleName("Render resolution")
-        left.addWidget(self.resolution)
-        grid_label = QtWidgets.QLabel("Grid")
-        self.grid_blend_mode = QtWidgets.QComboBox()
-        self.grid_blend_mode.setObjectName("grid_blend_mode")
-        self.grid_blend_mode.setAccessibleName("Grid blend mode")
-        self.grid_blend_mode.setToolTip("Blend the spatial grid with the particles")
-        grid_label.setBuddy(self.grid_blend_mode)
-        for mode in GridBlendMode:
-            self.grid_blend_mode.addItem(mode.name.title(), mode.value)
-        left.addWidget(grid_label)
-        left.addWidget(self.grid_blend_mode)
-        self.details_button = QtWidgets.QToolButton()
+        self.details_button = QtWidgets.QToolButton(self.canvas)
         self.details_button.setText("?")
         self.details_button.setToolTip("Cube controls and navigation help")
         self.details_button.setAccessibleName("Cube controls and navigation help")
         self.details_button.setCheckable(True)
-        left.addWidget(self.details_button)
+        self.details_button.setFixedSize(28, 28)
+        self._overlays.append(self.details_button)
         self.debug_panel, diagnostics = self.create_panel("debug_overlay")
-        self.debug_panel.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        debug_font = QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.SystemFont.FixedFont
         )
+        debug_font.setPixelSize(12)
+        if not QtGui.QFontInfo(debug_font).fixedPitch():
+            debug_font.setFamilies(
+                ["Menlo", "Consolas", "DejaVu Sans Mono", "Courier New"]
+            )
+        self.debug_grid_status = QtWidgets.QLabel()
+        diagnostics.addWidget(self.debug_grid_status)
         self.debug_readout = QtWidgets.QLabel()
         self.debug_readout.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        self.debug_readout.setFont(
-            QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
-        )
         diagnostics.addWidget(self.debug_readout)
+        self.resolution = QtWidgets.QComboBox()
+        self.resolution.setObjectName("render_resolution")
+        for percent in (25, 50, 75, 100):
+            self.resolution.addItem(f"{percent}%", percent / 100)
+        self.resolution.setCurrentIndex(self.resolution.findData(0.5))
+        self.resolution.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.resolution.setAccessibleName("Render ratio")
+        render_ratio = QtWidgets.QHBoxLayout()
+        render_ratio.setSpacing(0)
+        render_ratio_label = QtWidgets.QLabel("Render ratio")
+        render_ratio_label.setFixedWidth(
+            QtGui.QFontMetrics(debug_font).horizontalAdvance(" " * DEBUG_LABEL_WIDTH)
+        )
+        render_ratio_label.setBuddy(self.resolution)
+        render_ratio.addWidget(render_ratio_label)
+        render_ratio.addWidget(self.resolution)
+        render_ratio.addStretch()
+        diagnostics.addLayout(render_ratio)
         self.debug_panel.hide()
         self.debug_sample_start: float | None = None
         self.debug_frame_count = 0
+        grid_shortcut = QtGui.QShortcut(QtGui.QKeySequence("F2"), self)
+        grid_shortcut.setAutoRepeat(False)
+        grid_shortcut.activated.connect(self.toggle_grid)
         debug_shortcut = QtGui.QShortcut(QtGui.QKeySequence("F3"), self)
         debug_shortcut.setAutoRepeat(False)
         debug_shortcut.activated.connect(
@@ -1355,15 +1373,21 @@ class OverlayWindow(QtWidgets.QWidget):
         self.details, detail = self.create_panel("selection_overlay")
         self.details.setMinimumWidth(290)
         detail.addWidget(self.subtitle)
-        detail.addWidget(QtWidgets.QLabel("Cube depth from camera"))
+        depth_label = QtWidgets.QLabel("Cube centre depth from camera")
+        depth_label.setBuddy(self.cube_depth)
+        detail.addWidget(depth_label)
         for widget in (self.cube_depth, self.cube_position):
             detail.addWidget(widget)
         help_label = QtWidgets.QLabel(
-            "Click empty space to add · Click box to select\nDrag box to move · Alt-drag for depth\n"
-            "Drag corners to resize · Delete active box\n"
-            "Arrows to look · WASD to move\n"
-            "Space / Shift to rise / descend\nQ / E to roll · Scroll for speed\n"
-            "F3 to toggle rendering diagnostics"
+            "Click empty space to place a cube. Drag to size it as you place it.\n"
+            "Click a cube to select it. Drag its body to move it.\n"
+            "Drag a corner toward or away from the centre to resize.\n"
+            "Alt-drag up or down to change the centre depth.\n"
+            "Delete removes the selected cube. Esc cancels a drag.\n\n"
+            "WASD moves the camera. Arrow keys look around.\n"
+            "Space rises, Shift descends, and Q/E rolls.\n"
+            "Scroll to adjust movement speed.\n\n"
+            "F2 toggles the grid. F3 opens rendering diagnostics."
         )
         detail.addWidget(help_label)
         self.details.hide()
@@ -1408,6 +1432,7 @@ class OverlayWindow(QtWidgets.QWidget):
             "QFrame#point_layers_overlay { background: transparent; border: none; }"
         )
         points.setContentsMargins(0, 0, 0, 0)
+        points.setSpacing(0)
         points.setDirection(QtWidgets.QBoxLayout.Direction.TopToBottom)
         self.point_bars = {}
         for name, attribute, title in (
@@ -1468,6 +1493,14 @@ class OverlayWindow(QtWidgets.QWidget):
             QProgressBar::chunk { background: #70c7cf; }
             QWidget:disabled { color: #718093; }
         """)
+        for widget in (
+            self.debug_grid_status,
+            self.debug_readout,
+            render_ratio_label,
+            self.resolution,
+            self.resolution.view(),
+        ):
+            widget.setFont(debug_font)
 
     def create_panel(self, name: str) -> tuple[QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
         """
@@ -1602,12 +1635,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self.view = view
         self.scope_pill.setVisible(view.can_show_all_cells)
         self.refresh()
-        self.grid_blend_mode.setCurrentIndex(
-            self.grid_blend_mode.findData(view.grid_blend_mode.value)
-        )
-        self.grid_blend_mode.currentIndexChanged.connect(
-            lambda index: view.set_grid_blend_mode(self.grid_blend_mode.itemData(index))
-        )
+        self.show_grid_status(view.grid_blend_mode)
         self.quantity.currentIndexChanged.connect(self.change_color)
         self.resolution.currentIndexChanged.connect(self.change_resolution)
         self.gas_dots.toggled.connect(self.change_dot_mode)
@@ -1848,6 +1876,32 @@ class OverlayWindow(QtWidgets.QWidget):
             self.details.raise_()
         self.place_overlays()
 
+    def toggle_grid(self) -> None:
+        """Switch between additive blending and a hidden spatial grid."""
+        view = self.view
+        assert view is not None
+        view.set_grid_blend_mode(
+            GridBlendMode.ADDITIVE
+            if view.grid_blend_mode is GridBlendMode.OFF
+            else GridBlendMode.OFF
+        )
+
+    def show_grid_status(self, mode: GridBlendMode) -> None:
+        """
+        Display the current grid blending mode in the debug panel.
+
+        Parameters
+        ----------
+        mode : GridBlendMode
+            Current compositing mode of the spatial grid.
+        """
+        status = f"{'Grid (F2)':<{DEBUG_LABEL_WIDTH}}{mode.value.title()}"
+        if (
+            self.set_text(self.debug_grid_status, status)
+            and not self.debug_panel.isHidden()
+        ):
+            self.place_overlays()
+
     def show_debug_overlay(self, visible: bool) -> None:
         """
         Toggle the diagnostics and reset the frame rate sample.
@@ -1868,7 +1922,7 @@ class OverlayWindow(QtWidgets.QWidget):
 
     def update_debug_overlay(self, frame_start: float) -> None:
         """
-        Show the current projection and average frame cadence four times per second.
+        Update projection, camera and frame timing diagnostics four times per second.
 
         Parameters
         ----------
@@ -1908,11 +1962,18 @@ class OverlayWindow(QtWidgets.QWidget):
                 )
                 total += bounds.count
         width, height = view.renderer.physical_size
-        readout = (
-            f"Frame rate           {timing}\n"
-            f"SPH cull radius      {radius}\n"
-            f"Particles submitted  {submitted:,} / {total:,}\n"
-            f"Render resolution    {int(width)} × {int(height)} px"
+        x, y, z = view.camera.world.position
+        fields = (
+            ("Frame rate", timing),
+            ("SPH cull radius", radius),
+            ("Particles submitted", f"{submitted:,} / {total:,}"),
+            ("Render resolution", f"{int(width)} × {int(height)} px"),
+            ("Camera position", f"X {x:.6g} kpc"),
+            ("", f"Y {y:.6g} kpc"),
+            ("", f"Z {z:.6g} kpc"),
+        )
+        readout = "\n".join(
+            f"{label:<{DEBUG_LABEL_WIDTH}}{value}" for label, value in fields
         )
         if self.set_text(self.debug_readout, readout):
             self.place_overlays()
@@ -1986,10 +2047,14 @@ class OverlayWindow(QtWidgets.QWidget):
             self.cube_depth.setSingleStep(step)
         self.cube_depth.blockSignals(previous)
         if box is None or centre is None:
-            text = "Click to place a cube at this depth"
+            text = "Click the view to place a cube with its centre at this depth."
         else:
             x, y, z = centre
-            text = f"Box {box.id} · {len(tool.boxes)} boxes\nCentre (kpc): {x:.4g}, {y:.4g}, {z:.4g}\nSide: {box.side_length:.4g} kpc"
+            text = (
+                f"Cube {box.id} · {len(tool.boxes)} total\n"
+                f"Centre (kpc)  {x:.4g}, {y:.4g}, {z:.4g}\n"
+                f"Side length  {box.side_length:.4g} kpc"
+            )
         if self.set_text(self.cube_position, text):
             self.place_overlays()
 
@@ -2194,10 +2259,10 @@ class OverlayWindow(QtWidgets.QWidget):
                     hint.height(),
                     panel.isHidden(),
                 )
-        self.top_left.move(margin, margin)
+        self.details_button.move(margin, margin)
         self.debug_panel.move(w - self.debug_panel.width() - margin, margin)
         self.scope_pill.move((w - self.scope_pill.width()) // 2, margin)
-        self.details.move(margin, self.top_left.geometry().bottom() + 8)
+        self.details.move(margin, self.details_button.geometry().bottom() + 8)
         self.mapping_panel.move(
             w - self.mapping_panel.width() - margin,
             h - self.mapping_panel.height() - margin,
