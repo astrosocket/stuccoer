@@ -52,14 +52,14 @@ def test_integer_counts_resolve_through_log_colormap(
     assert density.output is not None and density.output.format == "rgba8unorm"
 
 
-@pytest.mark.parametrize(("near_clip", "visible_count"), [(None, 0), (0.001, 10)])
+@pytest.mark.parametrize(("near_clip", "visible_count"), [(None, 10), (0.02, 0)])
 def test_near_clip_keeps_close_points_in_view(
     offscreen_view: Callable[..., ParticleView],
     near_clip: float | None,
     visible_count: int,
 ) -> None:
     """
-    Render points between the automatic and explicit near clipping planes.
+    Keep nearby points visible by default and respect an explicit near clip.
 
     Parameters
     ----------
@@ -71,6 +71,10 @@ def test_near_clip_keeps_close_points_in_view(
         Expected number of points inside the view.
     """
     view = offscreen_view(point_data(), particle_type="stars", near_clip=near_clip)
+    framing_distance = np.linalg.norm(view.camera.world.position)
+    expected_near = framing_distance * 0.001 if near_clip is None else near_clip
+    assert view.camera.near == pytest.approx(expected_near)
+    assert view.camera.far == pytest.approx(framing_distance * 10_000)
     view.camera.local.position = (0, 0, 0.01)
     draw_frame(view)
     assert read_counts(view.point_densities["stars"]).sum() == visible_count
@@ -124,9 +128,35 @@ def test_point_deposition_tracks_resolution_and_geometry(
     assert deposit.call_count == 3
 
 
-@pytest.mark.parametrize("name", ["dark_matter", "black_holes"])
+@pytest.mark.parametrize(
+    ("name", "cmap"),
+    [("stars", "bone"), ("dark_matter", "inferno")],
+)
+def test_primary_point_colormap_defaults(
+    offscreen_view: Callable[..., ParticleView], name: str, cmap: str
+) -> None:
+    """
+    Use the particle group's default palette in standalone point views.
+
+    Parameters
+    ----------
+    offscreen_view : callable
+        Factory for a viewer with a test-owned canvas.
+    name : str
+        Primary particle group to display.
+    cmap : str
+        Expected default Matplotlib colormap.
+    """
+    view = offscreen_view(point_data(name), particle_type=name)
+    assert view.cmap == cmap
+    assert view.point_densities[name].view.cmap == cmap
+
+
+@pytest.mark.parametrize(
+    ("name", "default_cmap"), [("dark_matter", "inferno"), ("black_holes", "Greys_r")]
+)
 def test_optional_layers_are_lazy_cached_and_independent(
-    offscreen_view: Callable[..., ParticleView], name: str
+    offscreen_view: Callable[..., ParticleView], name: str, default_cmap: str
 ) -> None:
     """
     Read optional coordinates on demand and preserve independent count images.
@@ -137,6 +167,8 @@ def test_optional_layers_are_lazy_cached_and_independent(
         Factory for a viewer with a test-owned canvas.
     name : str
         Optional particle group to display.
+    default_cmap : str
+        Expected default Matplotlib colormap for the optional layer.
     """
     data = point_data()
     positions = physical_array(np.zeros((7, 3)), "kpc")
@@ -164,6 +196,7 @@ def test_optional_layers_are_lazy_cached_and_independent(
     initial = read_counts(primary)
     reader.assert_not_called()
     view.set_layer(name, True)
+    assert view.point_densities[name].view.cmap == default_cmap
     view.set_point_size(name, 0.1)
     view.set_point_density(name, cmap="plasma", color_limits=(1, 10))
     draw_frame(view)
@@ -276,6 +309,7 @@ def test_gas_dots_preserve_sph_mapping_and_layer_visibility(
     )
     view = offscreen_view(data, cmap="viridis", color_limits=(1, 100))
     view.set_layer("stars", True)
+    assert view.point_densities["stars"].view.cmap == "bone"
     camera_position = view.camera.world.position.copy()
     view.set_dot_mode(True)
     view.set_colors(cmap="plasma", color_limits=(0.1, 10))

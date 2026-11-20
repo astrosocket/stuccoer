@@ -33,7 +33,9 @@ def main() -> None:
         metavar="KPC",
         help="fixed SPH radius (adaptive by default, zero uses all points)",
     )
-    parser.add_argument("--experimental-sph-compute", action="store_true")
+    parser.add_argument(
+        "--fallback-render-mode", action="store_true", help="force raster SPH"
+    )
     args = parser.parse_args()
     if args.particles <= 0 or not np.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("particle count and duration must be positive")
@@ -46,9 +48,9 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
     if args.mode == "points" and (
-        args.sph_near_radius is not None or args.experimental_sph_compute
+        args.sph_near_radius is not None or args.fallback_render_mode
     ):
-        parser.error("the SPH radius and compute options require --mode sph")
+        parser.error("--sph-near-radius and --fallback-render-mode require --mode sph")
 
     from PySide6.QtCore import QTimer
 
@@ -63,13 +65,12 @@ def main() -> None:
         if not blend_adapters:
             parser.exit(1, "SPH requires a WebGPU adapter with float32-blendable.\n")
         preferred = {"float32-blendable"}
-        adapter = None
-        if args.experimental_sph_compute:
+        if not args.fallback_render_mode:
             preferred.add(SPH_COMPUTE_FEATURE)
-            adapter = next(
-                (device for device in blend_adapters if preferred <= device.features),
-                blend_adapters[0],
-            )
+        adapter = next(
+            (adapter for adapter in blend_adapters if preferred <= adapter.features),
+            blend_adapters[0],
+        )
         wgpu.preconfigure_default_device(
             "swiftvis-movement", adapter=adapter, preferred_features=preferred
         )
@@ -86,7 +87,7 @@ def main() -> None:
         render_scale=args.render_scale,
         movement_speed=args.movement_speed,
         sph_near_radius=args.sph_near_radius,
-        experimental_sph_compute=args.experimental_sph_compute,
+        fallback_render_mode=args.fallback_render_mode,
     )
     window = view.window
     assert window is not None

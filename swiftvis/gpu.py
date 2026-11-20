@@ -348,7 +348,7 @@ fn percentiles() {
     if (p.mapping.z > 0.5) { extent = exp(extent); }
     distribution.bounds[4] = extent.x;
     distribution.bounds[5] = extent.y;
-    let rank = vec2<f32>(0.01, 0.99) * f32(n-1u);
+    let rank = vec2<f32>(0.001, 0.999) * f32(n-1u);
     // Match linear interpolation between adjacent order statistics. Locating
     // just the fractional rank in a bin fails when adjacent samples have gaps.
     let ranks = vec4<f32>(floor(rank.x), ceil(rank.x), floor(rank.y), ceil(rank.y));
@@ -445,9 +445,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
     block_bounds: ParticleBlocks
     compute_block_buffer: wgpu.GPUBuffer
 
-    def __init__(
-        self, view: ProjectionView, *, experimental_compute: bool = False
-    ) -> None:
+    def __init__(self, view: ProjectionView, *, use_compute: bool = False) -> None:
         """
         Create the GPU pipelines, shared resources and projection scene.
 
@@ -455,7 +453,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         ----------
         view : ParticleView or DensityState
             Viewer settings and geometry used by the projection.
-        experimental_compute : bool, optional
+        use_compute : bool, optional
             Cache the hybrid SPH pipelines separately from the raster pipelines.
         """
         self.view = view
@@ -463,7 +461,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         self.uniform = self.device.create_buffer(
             size=128, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
         )
-        key = (self.device, type(self), experimental_compute)
+        key = (self.device, type(self), use_compute)
         pipelines = _PIPELINES.get(key)
         if pipelines is None:
             pipelines = self.create_pipelines()
@@ -1133,16 +1131,17 @@ class GPUSplats(GPUProjection["ParticleView"]):
         """
         require_sph_blending(view.renderer.device)
         self.use_compute = (
-            view.experimental_sph_compute
+            not view.fallback_render_mode
             and SPH_COMPUTE_FEATURE in view.renderer.device.features
         )
         self.position_key: tuple | None = None
         self.particle_key: tuple | None = None
         self.particle_order: np.ndarray | None = None
         self.adaptive_radius: AdaptiveSphRadius | None = None
+        self.radius_viewport: tuple[tuple[float, float], tuple[int, int]] | None = None
         self.near_radius: float | None = None
         self.cutoff = np.array([0, 0, 0, -1], dtype=np.float32)
-        super().__init__(view, experimental_compute=self.use_compute)
+        super().__init__(view, use_compute=self.use_compute)
 
     def create_deposition_pipeline(self) -> SplatPipelines | HybridSplatPipelines:
         """Compile the SPH deposition pipelines with shared accumulation targets."""
@@ -1438,26 +1437,27 @@ class GPUSplats(GPUProjection["ParticleView"]):
 
         width, height = view.renderer.physical_size
         size = int(width), int(height)
-        if min(size) < 1:
-            self.adaptive_radius = None
+        logical_size = view.renderer.logical_size
+        viewport = logical_size, size
+        viewport_changed = viewport != self.radius_viewport
+        self.radius_viewport = viewport
+        if min(size) < 1 or min(logical_size) <= 0:
             return
-        if self.adaptive_radius is None or size != self.size:
+        if self.adaptive_radius is None:
             self.adaptive_radius = AdaptiveSphRadius(
                 ramp=FrameTimeRamp(settings=view.sph_ramp)
             )
         control = self.adaptive_radius
         camera = view.camera
-        camera.set_view_size(*view.renderer.logical_size)
-        matrix = camera.camera_matrix  # ty: ignore[invalid-attribute-access]
-        key = matrix.tobytes()
+        key = camera.world.matrix.tobytes()
         previous_key, previous_fraction = control.camera_key, control.fraction
-        input_pending = control.input_pending
-        refine = control.update(now, key, displayed_radius=self.near_radius)
-        if input_pending and key == previous_key and refine:
-            # Measure the current radius again after same-pose input clears
-            # the previous idle timing sample.
+        resizing = viewport_changed and previous_key is not None
+        refine = control.update(
+            now, key, displayed_radius=self.near_radius, viewport_changed=resizing
+        )
+        if resizing:
             self.dirty = True
-        if self.dirty or key != previous_key or control.fraction != previous_fraction:
+        elif self.dirty or key != previous_key or control.fraction != previous_fraction:
             selection = view.selection
             radius = control.radius(
                 camera.world.position, selection["lower"], selection["upper"]
@@ -1469,11 +1469,16 @@ class GPUSplats(GPUProjection["ParticleView"]):
         self.allow_range_lock = (
             not control.legacy_idle_refinement or self.near_radius is None
         )
-        if refine:
-            if self.dirty or key != self._camera_key or size != self.size:
-                # The next scheduled draw starts after this one is presented.
+        if not refine:
+            return
+        if not resizing:
+            if control.idle.last_sample is None and control.idle.frame_start is None:
+                # Measure a fresh projection after input or at a settled size.
+                self.dirty = True
+            if self.dirty or key != previous_key:
+                # The next draw starts after this one is presented.
                 control.idle.frame_start = now
-            view.canvas.request_draw()
+        view.canvas.request_draw()
 
     def extra_params(self, params: np.ndarray, size: tuple[int, int]) -> None:
         """

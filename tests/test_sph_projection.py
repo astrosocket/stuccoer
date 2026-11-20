@@ -269,9 +269,9 @@ def test_hybrid_narrow_kernels_match_raster(
         color_limits=(-50, 150),
         size_scale=2,
     )
-    hybrid = offscreen_view(source, experimental_sph_compute=True, **options)
+    hybrid = offscreen_view(source, **options)
     assert hybrid.splats is not None and hybrid.splats.use_compute
-    raster = offscreen_view(source, **options)
+    raster = offscreen_view(source, fallback_render_mode=True, **options)
     assert raster.splats is not None and not raster.splats.use_compute
 
     frames = []
@@ -334,7 +334,7 @@ def test_sph_frustum_culling_preserves_edge_footprints(
         lengths=[1.5, 0.75, 0.4, 3, 1.5],
     )
     options = dict(
-        size_scale=2, color_limits=(1, 16), experimental_sph_compute=use_compute
+        size_scale=2, color_limits=(1, 16), fallback_render_mode=not use_compute
     )
     reference = offscreen_view(source, **options)
     monkeypatch.setattr(gpu, "PARTICLE_BLOCK_SIZE", 1)
@@ -398,7 +398,7 @@ def test_spherical_cutoff_changes_spatial_deposition(
         sph_data(positions=[[-0.25, -0.25, 0], [8.25, -0.25, 0]], lengths=[1.5, 3]),
         size_scale=2,
         sph_near_radius=11,
-        experimental_sph_compute=use_compute,
+        fallback_render_mode=not use_compute,
     )
     view.camera.fov = 0
     view.camera.width = view.camera.height = 96
@@ -464,16 +464,18 @@ def test_automatic_limits_follow_projected_pixels(
     np.testing.assert_allclose(
         splats.histogram_extent, [values.min(), values.max()], rtol=1e-5
     )
-    expected = np.percentile(values, [1, 99])
+    percentiles = [0.1, 99.9]
     if logarithmic:
         np.testing.assert_allclose(
             np.log(view.value_range),
-            np.log(expected),
+            np.percentile(np.log(values), percentiles),
             atol=np.ptp(np.log(values)) / 256,
         )
     else:
         np.testing.assert_allclose(
-            view.value_range, expected, atol=np.ptp(values) / 256
+            view.value_range,
+            np.percentile(values, percentiles),
+            atol=np.ptp(values) / 256,
         )
 
 

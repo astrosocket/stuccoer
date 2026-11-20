@@ -17,6 +17,7 @@ from swiftsimio import SWIFTDataset, cosmo_array
 
 from swiftvis import visualize
 from swiftvis.data import render_arrays
+from swiftvis.gpu import SPH_COMPUTE_FEATURE
 from swiftvis.viewer import ParticleView
 
 
@@ -102,7 +103,8 @@ def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
     sph = any("float32-blendable" in adapter.features for adapter in adapters)
     if sph:
         wgpu.preconfigure_default_device(
-            "swiftvis-performance", preferred_features={"float32-blendable"}
+            "swiftvis-performance",
+            preferred_features={"float32-blendable", SPH_COMPUTE_FEATURE},
         )
     else:
         print("SPH benchmarks skipped (adapter lacks float32-blendable).")

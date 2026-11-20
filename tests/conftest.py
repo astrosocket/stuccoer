@@ -10,6 +10,7 @@ from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import SWIFTDataset
 
 from swiftvis import visualize
+from swiftvis.gpu import SPH_COMPUTE_FEATURE
 from swiftvis.viewer import ParticleView
 
 
@@ -21,7 +22,7 @@ def gpu_device() -> wgpu.GPUDevice:
     Returns
     -------
     wgpu.GPUDevice
-        Device with FP32 blending enabled if an adapter supports it.
+        Device with optional FP32 blending and atomics enabled when supported.
     """
     adapters = wgpu.gpu.enumerate_adapters_sync()
     if not adapters:
@@ -31,7 +32,9 @@ def gpu_device() -> wgpu.GPUDevice:
         adapters[0],
     )
     wgpu.preconfigure_default_device(
-        "swiftvis-tests", adapter=adapter, preferred_features={"float32-blendable"}
+        "swiftvis-tests",
+        adapter=adapter,
+        preferred_features={"float32-blendable", SPH_COMPUTE_FEATURE},
     )
     return wgpu.get_default_device()
 

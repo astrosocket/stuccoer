@@ -486,6 +486,7 @@ def test_native_gas_controls_switch_renderers_and_restore_mapping() -> None:
     assert window is not None
     view.canvas.set_update_mode("ondemand")
     try:
+        assert window.scope_pill.isHidden()
         window.gas_dots.setChecked(True)
         density = view.point_densities["gas"]
         wait_for_window(
@@ -525,6 +526,7 @@ def test_native_scope_error_keeps_selection_and_allows_retry() -> None:
     assert window is not None
     view.canvas.set_update_mode("ondemand")
     try:
+        assert window.scope_pill.isVisible()
         geometry = view.points.geometry
         window.scope_pill.buttons[True].click()
         wait_for_window(view, lambda: not window.read_pending)

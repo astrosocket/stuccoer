@@ -1,4 +1,4 @@
-"""Experimental compute deposition for narrow SPH kernels."""
+"""Compute deposition for narrow SPH kernels."""
 
 SPH_COMPUTE_WGSL = """
 @group(0) @binding(3) var<storage, read_write> sums: array<atomic<f32>>;

@@ -18,9 +18,9 @@ from matplotlib import colormaps
 from PySide6 import QtCore, QtGui, QtWidgets
 from rendercanvas.qt import QRenderWidget
 
-from .mapping import NUMBER_DENSITY
+from .mapping import DEFAULT_POINT_COLORMAPS, NUMBER_DENSITY
 from .ui_actions import ReadResult, ReadTask
-from .viewer import sph_fields
+from .viewer import GridBlendMode, sph_fields
 
 ReadValue = TypeVar("ReadValue")
 VIEWER_INPUT_EVENTS = frozenset(
@@ -1261,6 +1261,9 @@ class OverlayWindow(QtWidgets.QWidget):
         self.logarithmic.setObjectName("logarithmic")
         self.auto_range = QtWidgets.QCheckBox()
         self.auto_range.setObjectName("automatic_colour_range")
+        self.auto_range.setToolTip(
+            "Use the 0.1 and 99.9 percentiles of covered projected pixels"
+        )
         self.minimum = QtWidgets.QLineEdit()
         self.maximum = QtWidgets.QLineEdit()
         self.minimum.setPlaceholderText("Minimum")
@@ -1304,13 +1307,26 @@ class OverlayWindow(QtWidgets.QWidget):
         )
         self._panel_size_keys = {}
         self.scope_pill = ScopePill(self.canvas)
+        self.scope_pill.hide()
         self._overlays.append(self.scope_pill)
         self.scope_pill.selected.connect(self.select_scope)
         self.top_left, left = self.create_panel("resolution_overlay")
         left.setDirection(QtWidgets.QBoxLayout.Direction.LeftToRight)
-        self.resolution.setMaximumWidth(82)
+        self.resolution.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
         self.resolution.setAccessibleName("Render resolution")
         left.addWidget(self.resolution)
+        grid_label = QtWidgets.QLabel("Grid")
+        self.grid_blend_mode = QtWidgets.QComboBox()
+        self.grid_blend_mode.setObjectName("grid_blend_mode")
+        self.grid_blend_mode.setAccessibleName("Grid blend mode")
+        self.grid_blend_mode.setToolTip("Blend the spatial grid with the particles")
+        grid_label.setBuddy(self.grid_blend_mode)
+        for mode in GridBlendMode:
+            self.grid_blend_mode.addItem(mode.name.title(), mode.value)
+        left.addWidget(grid_label)
+        left.addWidget(self.grid_blend_mode)
         self.details_button = QtWidgets.QToolButton()
         self.details_button.setText("?")
         self.details_button.setToolTip("Cube controls and navigation help")
@@ -1337,6 +1353,7 @@ class OverlayWindow(QtWidgets.QWidget):
         )
 
         self.details, detail = self.create_panel("selection_overlay")
+        self.details.setMinimumWidth(290)
         detail.addWidget(self.subtitle)
         detail.addWidget(QtWidgets.QLabel("Cube depth from camera"))
         for widget in (self.cube_depth, self.cube_position):
@@ -1533,7 +1550,9 @@ class OverlayWindow(QtWidgets.QWidget):
         density = view.point_densities.get(name)
         if density is not None:
             return density.view.cmap
-        return (view.point_mapping.cmap or view.cmap) if name == "gas" else view.cmap
+        if name == "gas":
+            return view.point_mapping.cmap or view.cmap
+        return DEFAULT_POINT_COLORMAPS.get(name, view.cmap)
 
     def resize_points(self, name: str, value: float) -> None:
         """
@@ -1581,7 +1600,14 @@ class OverlayWindow(QtWidgets.QWidget):
             Viewer whose scene, selection and controls are used.
         """
         self.view = view
+        self.scope_pill.setVisible(view.can_show_all_cells)
         self.refresh()
+        self.grid_blend_mode.setCurrentIndex(
+            self.grid_blend_mode.findData(view.grid_blend_mode.value)
+        )
+        self.grid_blend_mode.currentIndexChanged.connect(
+            lambda index: view.set_grid_blend_mode(self.grid_blend_mode.itemData(index))
+        )
         self.quantity.currentIndexChanged.connect(self.change_color)
         self.resolution.currentIndexChanged.connect(self.change_resolution)
         self.gas_dots.toggled.connect(self.change_dot_mode)
@@ -2024,11 +2050,6 @@ class OverlayWindow(QtWidgets.QWidget):
                 control.blockSignals(previous)
             self.set_checked(self.logarithmic, view.logarithmic)
             self.set_checked(self.auto_range, automatic)
-            self.auto_range.setToolTip(
-                "Use the 1st and 99th percentiles of covered projected pixels"
-                if view.active_projection is not None
-                else "Use the 1st and 99th percentiles of valid particle values"
-            )
             lo, hi = view.value_range
             if lo == hi:
                 if view.logarithmic:
@@ -2073,9 +2094,6 @@ class OverlayWindow(QtWidgets.QWidget):
             if view.r200_radius is not None:
                 subtitle += f"\nR200crit · {view.r200_radius:.4g} kpc"
             self.subtitle.setText(subtitle)
-            self.auto_range.setToolTip(
-                "Use the 1st and 99th percentiles of covered projected pixels"
-            )
             for name, (row, slider, label) in self.point_size_controls.items():
                 primary = name == view.particle_type and view.particle_type != "gas"
                 gas = name == "gas" and view.particle_type == "gas" and view.gas_visible
@@ -2163,7 +2181,6 @@ class OverlayWindow(QtWidgets.QWidget):
         self.points_panel.setFixedWidth(
             max(bar.width() for bar in self.point_bars.values())
         )
-        self.details.setFixedWidth(290)
         for panel in self._overlays:
             if panel.layout() is None:
                 continue

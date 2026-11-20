@@ -5,6 +5,7 @@ from typing import cast
 from unittest.mock import Mock, call, patch
 
 import numpy as np
+import pygfx as gfx
 import pytest
 
 from swiftvis.data import render_arrays
@@ -451,6 +452,50 @@ def test_adaptive_sph_radius_uses_camera_distance_to_selection_bounds() -> None:
     assert radius.radius(outside, lower, upper) is None
 
 
+def test_sph_radius_holds_through_viewport_transitions() -> None:
+    """Retain a refined physical cutoff while the output dimensions change."""
+    splats = Mock()
+    view = splats.view
+    view.sph_near_radius = None
+    view.points.visible = True
+    view.camera = gfx.PerspectiveCamera(70)
+    view.renderer.logical_size = (800, 600)
+    view.renderer.physical_size = (400, 300)
+    view.selection = {"lower": -np.ones(3), "upper": np.ones(3)}
+    view.sph_ramp = SphRampSettings()
+    splats.adaptive_radius = None
+    splats.radius_viewport = None
+    splats.near_radius = None
+    splats.dirty = True
+
+    GPUSplats.tune_near_radius(splats, 0)
+    baseline = splats.near_radius
+    GPUSplats.tune_near_radius(splats, 0.01)
+    refined = splats.near_radius
+    assert refined is not None and refined > baseline
+    control = splats.adaptive_radius
+
+    for width, height in ((1280, 720), (0, 0), (800, 600)):
+        view.renderer.logical_size = (width, height)
+        view.renderer.physical_size = (width // 2, height // 2)
+        splats.dirty = False
+        GPUSplats.tune_near_radius(splats, 0.02)
+        assert splats.adaptive_radius is control
+        assert splats.near_radius == refined
+        assert control.idle.frame_start is None
+
+    splats.dirty = False
+    GPUSplats.tune_near_radius(splats, 0.03)
+    assert splats.dirty
+    assert splats.near_radius == refined
+    GPUSplats.tune_near_radius(splats, 0.04)
+    assert splats.near_radius > refined
+
+    view.camera.local.x += 10
+    GPUSplats.tune_near_radius(splats, 0.05)
+    assert splats.near_radius == baseline
+
+
 @pytest.mark.parametrize("radius, visible", [(0.0, True), (11.0, True), (None, False)])
 def test_sph_renderer_suspends_refinement_for_fixed_radius_or_hidden_gas(
     radius: float | None, visible: bool
@@ -465,20 +510,41 @@ def test_sph_renderer_suspends_refinement_for_fixed_radius_or_hidden_gas(
     splats.view.canvas.request_draw.assert_not_called()
 
 
-def test_native_atomics_do_not_enable_experimental_sph() -> None:
-    """Keep the default viewer on the raster path on capable devices."""
-    device = SimpleNamespace(features={"float32-blendable", SPH_COMPUTE_FEATURE})
+@pytest.mark.parametrize(
+    "has_atomics, fallback_render_mode, use_compute",
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_sph_render_mode(
+    has_atomics: bool, fallback_render_mode: bool, use_compute: bool
+) -> None:
+    """
+    Prefer compute SPH and select raster when required or requested.
+
+    Parameters
+    ----------
+    has_atomics : bool
+        Whether the shared device has FP32 atomics enabled.
+    fallback_render_mode : bool
+        Whether the viewer explicitly forces raster SPH.
+    use_compute : bool
+        Whether compute SPH should be active.
+    """
+    features = {"float32-blendable"}
+    if has_atomics:
+        features.add(SPH_COMPUTE_FEATURE)
+    device = SimpleNamespace(features=features)
     view = cast(
         ParticleView,
         SimpleNamespace(
-            renderer=SimpleNamespace(device=device), experimental_sph_compute=False
+            renderer=SimpleNamespace(device=device),
+            fallback_render_mode=fallback_render_mode,
         ),
     )
     with patch.object(GPUProjection, "__init__", return_value=None):
-        assert not GPUSplats(view).use_compute
+        assert GPUSplats(view).use_compute is use_compute
 
 
-def test_experimental_sph_uses_host_bounded_draw() -> None:
+def test_compute_sph_uses_host_bounded_draw() -> None:
     """Encode a bounded quad draw independent of compute output."""
     splats = Mock()
     splats.visible_blocks = np.array([True])
@@ -508,7 +574,7 @@ def test_experimental_sph_uses_host_bounded_draw() -> None:
     ]
 
 
-def test_experimental_sph_clears_accumulation_with_no_visible_particles() -> None:
+def test_compute_sph_clears_accumulation_with_no_visible_particles() -> None:
     """Clear the accumulation targets when no visible blocks need deposition."""
     splats = Mock()
     splats.visible_blocks = np.array([False])
@@ -601,10 +667,12 @@ def test_kernel_ranges_intersect_visible_blocks_with_near_sphere() -> None:
 
 
 def test_render_arrays_accepts_gusteau_kernel_lengths() -> None:
-    """Read a native KernelLengths field through the gas geometry path."""
+    """Prefer smoothing lengths and fall back to native GUSTEAU kernel lengths."""
     source = sph_data(lengths=[1, 2])
     gas = getattr(source, "gas")
-    gas.kernel_lengths = gas.smoothing_lengths
-    del gas.smoothing_lengths
+    gas.kernel_lengths = 3 * gas.smoothing_lengths
     _, diameters = render_arrays(source, "gas", 2)
     np.testing.assert_array_equal(diameters, [2, 4])
+    del gas.smoothing_lengths
+    _, diameters = render_arrays(source, "gas", 2)
+    np.testing.assert_array_equal(diameters, [6, 12])

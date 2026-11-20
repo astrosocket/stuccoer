@@ -62,13 +62,29 @@ def test_metadata_discovers_components_and_columns_without_reading_particles() -
         name: SimpleNamespace(shape=shape, dtype=np.dtype(dtype))
         for name, (shape, dtype) in fields.items()
     }
+    handle["Gas/MassFractions/Oxygen"] = SimpleNamespace(
+        shape=(4,), dtype=np.dtype("f4")
+    )
+    subgroup_metadata = SimpleNamespace(
+        field_names=["oxygen"],
+        field_paths=["Gas/MassFractions/Oxygen"],
+    )
     metadata = SimpleNamespace(
         open_file=lambda: nullcontext(handle),
         field_names=list(fields),
         field_paths=list(fields),
         named_columns={"fractions": ["hydrogen", "helium"]},
+        subgroups={
+            "mass_fractions": subgroup_metadata,
+            "unavailable": subgroup_metadata,
+        },
     )
-    particles = NonCallableMock(spec_set=["group_metadata"], group_metadata=metadata)
+    mass_fractions = SimpleNamespace(oxygen=np.array([0.02, 0.03, 0.01, 0.04]))
+    particles = NonCallableMock(
+        spec_set=["group_metadata", "mass_fractions"],
+        group_metadata=metadata,
+        mass_fractions=mass_fractions,
+    )
     props = particle_properties(particles)
     assert props == {
         "masses": ParticleProperty("masses", (0,)),
@@ -78,6 +94,9 @@ def test_metadata_discovers_components_and_columns_without_reading_particles() -
         "velocities[z]": ParticleProperty("velocities", (2,)),
         "fractions.hydrogen": ParticleProperty("fractions", column="hydrogen"),
         "fractions.helium": ParticleProperty("fractions", column="helium"),
+        "mass_fractions.oxygen": ParticleProperty(
+            "oxygen", subgroups=("mass_fractions",)
+        ),
     }
 
     gas = SimpleNamespace(
@@ -85,6 +104,7 @@ def test_metadata_discovers_components_and_columns_without_reading_particles() -
             [[1, 2, 3]] * 4, "km/s", comoving=False, scale_factor=1, scale_exponent=0
         ),
         fractions=SimpleNamespace(hydrogen=np.array([0.7, 0.6, 0.5, 0.4])),
+        mass_fractions=mass_fractions,
     )
     source = cast(SWIFTDataset, SimpleNamespace(gas=gas))
     values, units = load_property(source, "gas", props["velocities[y]"], 4)
@@ -92,4 +112,7 @@ def test_metadata_discovers_components_and_columns_without_reading_particles() -
     assert units == "km/s"
     values, units = load_property(source, "gas", props["fractions.hydrogen"], 4)
     np.testing.assert_allclose(values, [0.7, 0.6, 0.5, 0.4])
+    assert units == "dimensionless"
+    values, units = load_property(source, "gas", props["mass_fractions.oxygen"], 4)
+    np.testing.assert_allclose(values, [0.02, 0.03, 0.01, 0.04])
     assert units == "dimensionless"

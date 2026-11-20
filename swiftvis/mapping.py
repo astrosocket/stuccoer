@@ -9,6 +9,11 @@ from matplotlib import colormaps
 ColorBounds = tuple[float, float]
 NUMBER_DENSITY = "number_density"
 DENSITY_UNITS = "particles / screen pixel²"
+DEFAULT_POINT_COLORMAPS = {
+    "stars": "bone",
+    "dark_matter": "inferno",
+    "black_holes": "Greys_r",
+}
 
 
 class ColorLimits(Enum):

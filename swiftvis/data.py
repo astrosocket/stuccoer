@@ -89,18 +89,17 @@ def render_arrays(
     Returns
     -------
     tuple[np.ndarray, np.ndarray | None]
-        Positions in physical kpc and SPH diameters, if smoothing lengths exist.
+        Positions in physical kpc and SPH diameters from gas smoothing lengths
+        or, if absent, gas kernel lengths.
     """
     particles = getattr(galaxy, particle_type)
     positions = physical_positions(particles)
     if not len(positions):
         raise ValueError(f"{particle_type} must contain at least one particle")
-    smoothing_lengths = (
-        getattr(particles, "smoothing_lengths", None)
-        if particle_type == "gas"
-        else None
-    )
-    if smoothing_lengths is None and particle_type == "gas":
+    if particle_type != "gas":
+        return positions, None
+    smoothing_lengths = getattr(particles, "smoothing_lengths", None)
+    if smoothing_lengths is None:
         smoothing_lengths = getattr(particles, "kernel_lengths", None)
     if smoothing_lengths is None:
         return positions, None

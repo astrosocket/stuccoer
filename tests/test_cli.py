@@ -25,7 +25,8 @@ def test_module_runs_cli() -> None:
     assert "--sph-target-fps FPS" in result.stdout
     assert "--sph-ramp-up FRACTION" in result.stdout
     assert "--sph-ramp-down GAIN" in result.stdout
-    assert "--experimental-sph-compute" in result.stdout
+    assert "--fallback-render-mode" in result.stdout
+    assert "--experimental-sph-compute" not in result.stdout
     assert "--fov" in result.stdout
     assert "--near-clip" in result.stdout
     assert "--backend" not in result.stdout
@@ -102,16 +103,16 @@ def test_local_cli_passes_loaded_data_to_viewer(
 
 
 @pytest.mark.parametrize(
-    "near_radius, experimental",
+    "near_radius, fallback_render_mode",
     [(None, False), (0.0, True), (125.5, False)],
 )
 def test_cli_passes_sph_options(
     monkeypatch: pytest.MonkeyPatch,
     near_radius: float | None,
-    experimental: bool,
+    fallback_render_mode: bool,
 ) -> None:
     """
-    Pass SPH settings to the viewer and request FP32 atomics only on opt-in.
+    Pass SPH settings to the viewer and request FP32 atomics by default.
 
     Parameters
     ----------
@@ -119,8 +120,8 @@ def test_cli_passes_sph_options(
         Fixture used to isolate snapshot loading and GPU setup.
     near_radius : float or None
         Physical near cutoff passed on the command line.
-    experimental : bool
-        Whether the command line explicitly requests experimental compute.
+    fallback_render_mode : bool
+        Whether the command line forces raster SPH.
     """
     import swiftsimio
     import wgpu
@@ -148,8 +149,9 @@ def test_cli_passes_sph_options(
     if near_radius is not None:
         args.extend(("--sph-near-radius", str(near_radius)))
     features = {"float32-blendable"}
-    if experimental:
-        args.append("--experimental-sph-compute")
+    if fallback_render_mode:
+        args.append("--fallback-render-mode")
+    else:
         features.add("shader-float32-atomic")
     main.main(args)
 
@@ -158,7 +160,7 @@ def test_cli_passes_sph_options(
     assert launch.call_args.kwargs["sph_ramp"] == SphRampSettings(
         target_fps=40, ramp_up=0.02, ramp_down=4
     )
-    assert launch.call_args.kwargs["experimental_sph_compute"] == experimental
+    assert launch.call_args.kwargs["fallback_render_mode"] == fallback_render_mode
     configure.assert_called_once_with("swiftvis-cli", preferred_features=features)
 
 

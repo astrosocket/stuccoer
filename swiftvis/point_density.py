@@ -17,7 +17,7 @@ from pygfx.renderers.wgpu import Binding
 from .gpu import PARAMS_WGSL, VISIBLE_PARTICLES_WGSL, GPUProjection
 from .mapping import DENSITY_UNITS as DENSITY_UNITS
 from .mapping import NUMBER_DENSITY as NUMBER_DENSITY
-from .mapping import ColorMapping
+from .mapping import DEFAULT_POINT_COLORMAPS, ColorMapping
 from .spatial import PARTICLE_BLOCK_SIZE, ParticleBlocks, spatial_order
 
 _COUNT_WGSL = (
@@ -91,7 +91,7 @@ class DensityState:
         self.mapping = (
             owner.point_mapping
             if name == owner.particle_type
-            else ColorMapping(NUMBER_DENSITY, True)
+            else ColorMapping(NUMBER_DENSITY, True, DEFAULT_POINT_COLORMAPS.get(name))
         )
         self.alpha = (
             owner.alpha

@@ -17,7 +17,8 @@ import wgpu
 from swiftvis import visualize
 
 wgpu.preconfigure_default_device(
-    "my-application", preferred_features={"float32-blendable"}
+    "my-application",
+    preferred_features={"float32-blendable", "shader-float32-atomic"},
 )
 data = swiftsimio.load("snapshot.hdf5")
 view = visualize(data)
@@ -95,8 +96,8 @@ button to reveal its size slider and a **colormap dropdown immediately to the
 right**. Each layer's choice is retained across toggles and Halo/Cell switches;
 the menu keeps the slider row open while you choose. The gas dropdown is enabled
 in Dots mode, and its palette is remembered separately from the SPH palette.
-Layers share the active colormap until you configure them individually, either
-through these dropdowns or programmatically:
+Stars default to `bone`, dark matter to `inferno`, and black holes to `Greys_r`.
+You can change each layer's colormap through its dropdown or programmatically:
 
 ```python
 view.set_layer("stars", True)
@@ -114,8 +115,11 @@ count or colour image is downloaded during rendering.
 ## GPU SPH projection
 
 SPH requires `float32-blendable` on pygfx's shared device. Embedding applications
-enable it before creating a renderer, as shown above. The CLI configures it
-automatically. Point rendering works without that feature.
+enable it before creating a renderer, as shown above. SPH uses compute when the
+device has `shader-float32-atomic` enabled and falls back to raster otherwise.
+The CLI requests both features automatically. To force raster SPH, pass
+`--fallback-render-mode` on the CLI or `fallback_render_mode=True` to
+`visualize()`. Point rendering works without either feature.
 
 Mean projection resolves `sum(m*q*W)/sum(m*W)`; `projection="sum"` resolves
 `sum(q*W)` in physical field units/kpc². Auto limits use covered projected pixels,

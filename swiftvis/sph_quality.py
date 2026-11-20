@@ -33,7 +33,7 @@ class SphRampSettings:
     """
 
     target_fps: float = 60.0
-    ramp_up: float = 1 / 128
+    ramp_up: float = 0.01
     ramp_down: float = 0.6
 
     def __post_init__(self) -> None:
@@ -277,7 +277,12 @@ class AdaptiveSphRadius:
         self.input_pending = True
 
     def update(
-        self, now: float, camera_key: bytes, *, displayed_radius: float | None = None
+        self,
+        now: float,
+        camera_key: bytes,
+        *,
+        displayed_radius: float | None = None,
+        viewport_changed: bool = False,
     ) -> bool:
         """
         Choose the distance fraction from frame pacing and camera motion.
@@ -287,9 +292,11 @@ class AdaptiveSphRadius:
         now : float
             Current frame start time from a monotonic clock, in seconds.
         camera_key : bytes
-            Current camera matrix after applying the controls.
+            Current world transform of the camera after applying the controls.
         displayed_radius : float or None, optional
             Physical cutoff of the preceding projection, or None for full coverage.
+        viewport_changed : bool, optional
+            Whether the viewport dimensions changed since the preceding frame.
 
         Returns
         -------
@@ -297,9 +304,16 @@ class AdaptiveSphRadius:
             Whether another redraw is needed to refine the stationary view.
         """
         moved = camera_key != self.camera_key
-        if moved or self.input_pending:
+        if viewport_changed or moved or self.input_pending:
             self.input_pending = False
-            if moved and self.previous_moving_frame is not None:
+            if viewport_changed:
+                # Time spent reallocating or presenting a different target
+                # cannot guide the next radius. Keep the displayed fraction.
+                self.ramp.reset_timing()
+                if self.previous_moving_frame is not None:
+                    self.ramp.fraction = self.fraction
+                self.idle = IdleRefinement()
+            elif moved and self.previous_moving_frame is not None:
                 self.ramp.observe(now - self.previous_moving_frame)
                 self.fraction = self.ramp.fraction
                 if self.fraction == 0.0:
@@ -323,7 +337,9 @@ class AdaptiveSphRadius:
                     self.ramp.fraction = self.fraction
                 self.idle = IdleRefinement()
             self.previous_moving_frame = (
-                now if moved and self.camera_key is not None else None
+                now
+                if moved and not viewport_changed and self.camera_key is not None
+                else None
             )
             self.camera_key = camera_key
             self.camera_changed_at = now

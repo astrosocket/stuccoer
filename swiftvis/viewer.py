@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
@@ -24,6 +25,7 @@ from .data import (
 )
 from .gpu import GPUSplats, require_sph_blending
 from .mapping import (
+    DEFAULT_POINT_COLORMAPS,
     DENSITY_UNITS,
     NUMBER_DENSITY,
     ColorBounds,
@@ -46,6 +48,14 @@ Quantity = tuple[np.ndarray | None, str]
 SphMapping = tuple[str, bool, ColorBounds, int]
 SPH_SIZE_SCALE = 3.794734
 POINT_LAYERS = ("gas", "dark_matter", "stars", "black_holes")
+
+
+class GridBlendMode(StrEnum):
+    """Compositing options for the spatial reference grid."""
+
+    ADDITIVE = "additive"
+    NORMAL = "normal"
+    OFF = "off"
 
 
 class Selection(TypedDict):
@@ -354,6 +364,10 @@ class ParticleView:
         Optional point geometry keyed by particle group name.
     point_densities : dict
         Independent projected count renderers keyed by particle group name.
+    grid : pygfx.Grid
+        Spatial reference grid.
+    grid_blend_mode : GridBlendMode
+        Compositing mode for the reference grid.
     selection_sources : dict
         Caller-supplied sources keyed by False for halo and True for cell scope.
     selections : dict
@@ -365,8 +379,8 @@ class ParticleView:
         the native window and projected-size selection on supplied canvases.
     sph_ramp : SphRampSettings
         Frame target and rates for adaptive SPH during camera motion.
-    experimental_sph_compute : bool
-        Whether to request experimental SPH compute on a compatible device.
+    fallback_render_mode : bool
+        Whether to force raster SPH even when the device supports compute SPH.
     movement_speed : float or None
         Fixed physical kpc/s, or None to scale speed with the selection size.
     window : OverlayWindow or None
@@ -393,7 +407,9 @@ class ParticleView:
     point_mapping: ColorMapping
     point_size: float
     alpha: float
+    grid: gfx.Grid = field(kw_only=True)
     window: OverlayWindow | None = None
+    grid_blend_mode: GridBlendMode = field(default=GridBlendMode.OFF, init=False)
     layers: dict[str, gfx.Points | None] = field(default_factory=dict)
     point_densities: dict[str, PointDensity] = field(default_factory=dict)
     layer_counts: dict[str, int] = field(default_factory=dict)
@@ -404,7 +420,7 @@ class ParticleView:
     max_smoothing_length: float | None = field(default=None, kw_only=True)
     sph_near_radius: float | None = field(default=None, kw_only=True)
     sph_ramp: SphRampSettings = field(default=DEFAULT_SPH_RAMP, kw_only=True)
-    experimental_sph_compute: bool = field(default=False, kw_only=True)
+    fallback_render_mode: bool = field(default=False, kw_only=True)
     selection_sources: dict[bool, SWIFTDataset | SWIFTGalaxy] = field(
         default_factory=dict
     )
@@ -628,6 +644,30 @@ class ParticleView:
             return self.point_densities.get(self.particle_type)
         return self.splats
 
+    def set_grid_blend_mode(self, mode: str) -> None:
+        """
+        Set how the spatial reference grid combines with the view.
+
+        Parameters
+        ----------
+        mode : {"additive", "normal", "off"}
+            Additive brightens existing colours, normal uses alpha blending,
+            and off hides the grid.
+        """
+        blend_mode = GridBlendMode(mode)
+        if blend_mode is self.grid_blend_mode:
+            return
+        self.grid_blend_mode = blend_mode
+        self.grid.visible = blend_mode is not GridBlendMode.OFF
+        if self.grid.visible:
+            material = cast(gfx.GridMaterial, self.grid.material)
+            alpha_mode = "add" if blend_mode is GridBlendMode.ADDITIVE else "blend"
+            material.alpha_mode = alpha_mode  # ty: ignore[invalid-assignment]
+        if self.window is not None:
+            selector = self.window.grid_blend_mode
+            selector.setCurrentIndex(selector.findData(blend_mode.value))
+        self.canvas.request_draw()
+
     def ensure_point_density(self, name: str, points: gfx.Points) -> PointDensity:
         """
         Create or update the count renderer for a point layer.
@@ -695,7 +735,10 @@ class ParticleView:
         bool
             Whether both halo and cell selections are available.
         """
-        return False in self.selection_sources and True in self.selection_sources
+        sources = self.selection_sources
+        return (
+            False in sources and True in sources and sources[False] is not sources[True]
+        )
 
     def load_quantity(self, name: str) -> tuple[np.ndarray | None, str]:
         """
@@ -1063,7 +1106,7 @@ def visualize(
     *,
     particle_type: str = "gas",
     color_by: str | None = None,
-    cmap: str = "twilight",
+    cmap: str | None = None,
     logarithmic: bool | None = None,
     color_limits: tuple[float, float] | None = None,
     alpha: float | None = None,
@@ -1071,7 +1114,7 @@ def visualize(
     max_smoothing_length: float | None = None,
     sph_near_radius: float | None = None,
     sph_ramp: SphRampSettings = DEFAULT_SPH_RAMP,
-    experimental_sph_compute: bool = False,
+    fallback_render_mode: bool = False,
     projection: str = "mean",
     point_size: float = 0.1,
     render_scale: float = 0.5,
@@ -1079,6 +1122,7 @@ def visualize(
     near_clip: float | None = None,
     movement_speed: float | None = None,
     grid: bool = True,
+    grid_blend_mode: str = GridBlendMode.ADDITIVE,
     boundary: tuple | None = None,
     particle_selections: Mapping[str, SWIFTDataset | SWIFTGalaxy] | None = None,
     canvas: BaseRenderCanvas | None = None,
@@ -1097,8 +1141,8 @@ def visualize(
         Particle group to display: gas, stars or dark matter.
     color_by : str | None
         Scalar field to colour by, or None to select an available default.
-    cmap : str
-        Matplotlib colormap name; None retains the current map.
+    cmap : str | None
+        Matplotlib colormap for the primary particle group, or None for its default.
     logarithmic : bool | None
         Whether to use logarithmic colours; None chooses from the field values.
     color_limits : tuple[float, float] | None
@@ -1117,9 +1161,9 @@ def visualize(
     sph_ramp : SphRampSettings, optional
         Moving-camera FPS target, upward step and exponential backoff gain.
         Over three stationary seconds the target decays to at most 10 FPS.
-    experimental_sph_compute : bool
-        Use experimental SPH compute if the shared device has
-        shader-float32-atomic enabled.
+    fallback_render_mode : bool
+        Force raster SPH. By default, SPH uses compute when the shared device
+        has shader-float32-atomic enabled and raster otherwise.
     projection : str
         Mean scalar projection or sum per physical kpc squared.
     point_size : float
@@ -1129,11 +1173,14 @@ def visualize(
     fov : float
         Initial camera field of view in degrees, between 1 and 179.
     near_clip : float | None
-        Near clipping distance in physical kpc, or None to scale with the scene.
+        Near clipping distance in physical kpc, or None to use 0.1% of the
+        initial camera distance to the scene centre.
     movement_speed : float | None
         Fixed speed in physical kpc/s, or None to scale with selection size.
     grid : bool
-        Whether to show the spatial reference grid.
+        Whether to show the spatial reference grid initially.
+    grid_blend_mode : {"additive", "normal", "off"}
+        Initial grid blend mode. ``grid=False`` starts with the grid hidden.
     boundary : tuple | None
         Positive radius and three-component centre in physical kpc, or None.
     particle_selections : dict[str, object] | None
@@ -1163,10 +1210,11 @@ def visualize(
     Gas with smoothing lengths uses GPU Wendland C2 SPH. Gas without
     smoothing lengths and other particle types use projected point counts.
     SPH requires the embedding application to enable float32-blendable on its
-    shared wgpu device before creating any renderer. The CLI configures this
-    automatically.
+    shared wgpu device before creating any renderer. Enable shader-float32-atomic
+    on compatible devices for compute SPH. The CLI requests these features
+    automatically, skipping atomics in fallback render mode.
 
-    Automatic colour limits use the 1st–99th percentiles of covered pixels.
+    Automatic colour limits use the 0.1 and 99.9 percentiles of covered pixels.
     Sum projection uses field units/kpc**2; mean uses physical field units.
     Supply particle_selections={"halo": bound, "cell": unmasked} to enable
     ui_v2's Halo/Cell switch. Both sources must already share a coordinate frame.
@@ -1181,6 +1229,7 @@ def visualize(
         raise ValueError("projection must be mean or sum")
     if present_method not in ("bitmap", "screen"):
         raise ValueError("present_method must be bitmap or screen")
+    initial_grid_mode = GridBlendMode(grid_blend_mode) if grid else GridBlendMode.OFF
     if alpha is None:
         alpha = 1.0
     if size_scale is None:
@@ -1266,14 +1315,16 @@ def visualize(
     # pygfx also accepts an explicit bounding sphere despite the WorldObject annotation.
     sphere = (*centre, radius)
     camera.show_object(sphere, scale=1.2)  # ty: ignore[invalid-argument-type]
-    if near_clip is not None:
-        far_clip = camera.far
-        if near_clip >= far_clip:
-            raise ValueError(
-                f"near_clip must be less than the far clip ({far_clip:g} kpc)"
-            )
-        camera.depth_range = (near_clip, far_clip)
+    far_clip = camera.far
+    if near_clip is None:
+        # pygfx uses 1% of the framing distance for the perspective near plane.
+        near_clip = camera.near / 10
+    if near_clip >= far_clip:
+        raise ValueError(f"near_clip must be less than the far clip ({far_clip:g} kpc)")
+    camera.depth_range = (near_clip, far_clip)
 
+    if cmap is None:
+        cmap = DEFAULT_POINT_COLORMAPS.get(particle_type, "twilight")
     settings = ColorMapping(color_by=color_by, logarithmic=logarithmic, cmap=cmap)
     mapping = None
     if sizes is not None:
@@ -1326,22 +1377,24 @@ def visualize(
         )
         r200_circle.local.position = r200_centre
         scene.add(r200_circle)
-    if grid:
-        step = 10.0 ** np.floor(np.log10(max(extent, max_padding, 0.001)))
-        floor = gfx.Grid(
-            None,
-            gfx.GridMaterial(
-                major_step=step,
-                minor_step=step / 10,
-                thickness_space="world",
-                major_thickness=step / 100,
-                minor_thickness=step / 1000,
-                infinite=True,
-            ),
-            orientation="xz",
-        )
-        floor.local.y = float(selection["lower"][1]) - max_padding
-        scene.add(floor)
+    step = 10.0 ** np.floor(np.log10(max(extent, max_padding, 0.001)))
+    floor = gfx.Grid(
+        None,
+        gfx.GridMaterial(
+            major_step=step,
+            minor_step=step / 10,
+            thickness_space="world",
+            major_thickness=step / 100,
+            minor_thickness=step / 1000,
+            infinite=True,
+            opacity=0.16,
+            alpha_test=0,
+        ),
+        orientation="xz",
+        visible=False,
+    )
+    floor.local.y = float(selection["lower"][1]) - max_padding
+    scene.add(floor)
     controller = GalaxyFlyController(camera)
     controller_viewport = gfx.Viewport.from_viewport_or_renderer(renderer)
     renderer.add_event_handler(
@@ -1366,6 +1419,7 @@ def visualize(
         ColorMapping(NUMBER_DENSITY, True, cmap if mapping is None else None),
         point_size,
         alpha,
+        grid=floor,
         window=window,
         r200_circle=r200_circle,
         r200_radius=boundary[0] if boundary is not None else None,
@@ -1373,7 +1427,7 @@ def visualize(
         max_smoothing_length=max_smoothing_length,
         sph_near_radius=sph_near_radius,
         sph_ramp=sph_ramp,
-        experimental_sph_compute=experimental_sph_compute,
+        fallback_render_mode=fallback_render_mode,
         projection=projection,
         selection_sources=selection_sources,
         selections={all_cells: selection},
@@ -1381,6 +1435,7 @@ def visualize(
         _initial_movement_scale=movement_scale(selection),
         _initial_movement_speed=controller.speed,
     )
+    view.set_grid_blend_mode(initial_grid_mode)
     if movement_speed is not None:
         view.set_movement_speed(movement_speed)
     from .cube import CubeTool

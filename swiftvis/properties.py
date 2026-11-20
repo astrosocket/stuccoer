@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from swiftgalaxy import SWIFTGalaxy
     from swiftsimio import SWIFTDataset
+    from swiftsimio.metadata.objects import SWIFTGroupMetadata
 
 from dataclasses import dataclass
 
@@ -26,11 +27,14 @@ class ParticleProperty:
         Tensor indices after the leading particle axis; empty for a scalar.
     column : str or None, optional
         Named column attribute, or None for an unnamed field.
+    subgroups : tuple of str, optional
+        Attribute path from the particle group to the field's parent group.
     """
 
     field: str
     component: tuple[int, ...] = ()
     column: str | None = None
+    subgroups: tuple[str, ...] = ()
 
 
 def particle_properties(particles: object) -> dict[str, ParticleProperty]:
@@ -54,6 +58,7 @@ def particle_properties(particles: object) -> dict[str, ParticleProperty]:
         shape: tuple[int, ...],
         dtype: np.dtype,
         columns: list[str] | None = None,
+        subgroups: tuple[str, ...] = (),
     ) -> None:
         """
         Register numeric scalar and component field choices.
@@ -68,33 +73,60 @@ def particle_properties(particles: object) -> dict[str, ParticleProperty]:
             Numeric storage dtype reported by the particle field.
         columns : list[str] | None
             Named field columns, if present.
+        subgroups : tuple of str
+            Attribute path to the field's parent group.
         """
         if len(shape) < 1 or np.dtype(dtype).kind not in "fiub":
             return
+        label = ".".join((*subgroups, name))
         if len(shape) == 1:
-            result[name] = ParticleProperty(name)
+            result[label] = ParticleProperty(name, subgroups=subgroups)
         elif columns and len(shape) == 2:
             for column in columns:
-                result[f"{name}.{column}"] = ParticleProperty(name, column=column)
+                result[f"{label}.{column}"] = ParticleProperty(
+                    name, column=column, subgroups=subgroups
+                )
         elif np.prod(shape[1:]) == 1:
             # Snapshot scalar fields may be stored as (N,1), not just (N,).
-            result[name] = ParticleProperty(name, (0,) * (len(shape) - 1))
+            result[label] = ParticleProperty(
+                name, (0,) * (len(shape) - 1), subgroups=subgroups
+            )
         else:
             for component in np.ndindex(shape[1:]):
-                suffix = ",".join(map(str, component))
-                label = "xyz"[component[0]] if shape[1:] == (3,) else suffix
-                result[f"{name}[{label}]"] = ParticleProperty(name, component)
+                suffix = (
+                    "xyz"[component[0]]
+                    if shape[1:] == (3,)
+                    else ",".join(map(str, component))
+                )
+                result[f"{label}[{suffix}]"] = ParticleProperty(
+                    name, component, subgroups=subgroups
+                )
 
     metadata = getattr(particles, "group_metadata", None)
     if metadata is not None:
         with metadata.open_file() as handle:
-            for name, path in zip(metadata.field_names, metadata.field_paths):
-                dataset = handle[path]
-                add(
-                    name,
-                    dataset.shape,
-                    dataset.dtype,
-                    getattr(metadata, "named_columns", {}).get(path),
+            groups: list[tuple[tuple[str, ...], object, SWIFTGroupMetadata]] = [
+                ((), particles, metadata)
+            ]
+            while groups:
+                subgroups, group, group_metadata = groups.pop()
+                for name, path in zip(
+                    group_metadata.field_names, group_metadata.field_paths
+                ):
+                    dataset = handle[path]
+                    add(
+                        name,
+                        dataset.shape,
+                        dataset.dtype,
+                        getattr(group_metadata, "named_columns", {}).get(path),
+                        subgroups,
+                    )
+                groups.extend(
+                    ((*subgroups, name), subgroup, child_metadata)
+                    for name, child_metadata in getattr(
+                        group_metadata, "subgroups", {}
+                    ).items()
+                    if (subgroup := getattr(group, name, None)) is not None
                 )
     else:
         for name, value in vars(particles).items():
@@ -131,7 +163,10 @@ def load_property(
     tuple[np.ndarray, str]
         Independent physical scalar values and their unit label.
     """
-    data = getattr(getattr(galaxy, particle_type), spec.field)
+    data = getattr(galaxy, particle_type)
+    for subgroup in spec.subgroups:
+        data = getattr(data, subgroup)
+    data = getattr(data, spec.field)
     if spec.column is not None:
         data = getattr(data, spec.column)
     if spec.component:

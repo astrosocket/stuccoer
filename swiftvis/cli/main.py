@@ -155,12 +155,14 @@ def parser() -> argparse.ArgumentParser:
         help="exponential gain for over-budget frames (default %(default)g)",
     )
     result.add_argument(
-        "--experimental-sph-compute",
+        "--fallback-render-mode",
         action="store_true",
-        help="opt into experimental SPH compute on devices with FP32 atomics",
+        help="force raster SPH (otherwise use compute when FP32 atomics are available)",
     )
     result.add_argument("--color-by")
-    result.add_argument("--cmap", default="twilight")
+    result.add_argument(
+        "--cmap", help="Matplotlib colormap (defaults to the particle group's palette)"
+    )
     result.add_argument("--linear", action="store_true")
     result.add_argument("--color-limits", nargs=2, type=float, metavar=("MIN", "MAX"))
     result.add_argument(
@@ -174,7 +176,7 @@ def parser() -> argparse.ArgumentParser:
         "--near-clip",
         type=float,
         metavar="KPC",
-        help="near clipping distance in physical kpc (automatic by default)",
+        help="near clipping distance in physical kpc (default: 0.1%% of the initial framing distance)",
     )
     result.add_argument(
         "--movement-speed",
@@ -344,9 +346,11 @@ def main(argv: list[str] | None = None) -> ParticleView:
         if args.particle_type == "gas":
             import wgpu
 
+            from swiftvis.gpu import SPH_COMPUTE_FEATURE
+
             features = {"float32-blendable"}
-            if args.experimental_sph_compute:
-                features.add("shader-float32-atomic")
+            if not args.fallback_render_mode:
+                features.add(SPH_COMPUTE_FEATURE)
             wgpu.preconfigure_default_device(
                 "swiftvis-cli", preferred_features=features
             )
@@ -357,7 +361,7 @@ def main(argv: list[str] | None = None) -> ParticleView:
             max_smoothing_length=args.max_smoothing_length,
             sph_near_radius=args.sph_near_radius,
             sph_ramp=sph_ramp,
-            experimental_sph_compute=args.experimental_sph_compute,
+            fallback_render_mode=args.fallback_render_mode,
             color_by=args.color_by,
             cmap=args.cmap,
             logarithmic=False if args.linear else None,
