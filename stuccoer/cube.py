@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
 
 from itertools import product
 from types import SimpleNamespace

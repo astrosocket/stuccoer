@@ -8,8 +8,8 @@ import pytest
 import wgpu
 from matplotlib import colormaps
 
-from swiftvis import gpu
-from swiftvis.viewer import ParticleView
+from stuccoer import gpu
+from stuccoer.viewer import ParticleView
 from tests.render_data import draw_frame, read_sph_plane, sph_data
 
 pytestmark = pytest.mark.usefixtures("sph_device")

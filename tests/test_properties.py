@@ -6,8 +6,8 @@ from typing import cast
 import numpy as np
 from swiftsimio import SWIFTDataset, cosmo_array
 
-from swiftvis.data import physical_positions
-from swiftvis.properties import ParticleProperty, load_property
+from stuccoer.data import physical_positions
+from stuccoer.properties import ParticleProperty, load_property
 
 
 def test_loaded_property_does_not_alias_input() -> None:
@@ -49,7 +49,7 @@ def test_metadata_discovers_components_and_columns_without_reading_particles() -
     from contextlib import nullcontext
     from unittest.mock import NonCallableMock
 
-    from swiftvis.properties import particle_properties
+    from stuccoer.properties import particle_properties
 
     fields = {
         "masses": ((4, 1), "f4"),

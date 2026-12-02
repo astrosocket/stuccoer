@@ -15,11 +15,11 @@ import wgpu
 from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import SWIFTDataset, cosmo_array
 
-from swiftvis import visualize
-from swiftvis.data import render_arrays
-from swiftvis.gpu import SPH_COMPUTE_FEATURE
-from swiftvis.spatial import spatial_order
-from swiftvis.viewer import ParticleView
+from stuccoer import visualize
+from stuccoer.data import render_arrays
+from stuccoer.gpu import SPH_COMPUTE_FEATURE
+from stuccoer.spatial import spatial_order
+from stuccoer.viewer import ParticleView
 
 
 def measure(name: str, action: Callable[[], object], repeats: int) -> None:
@@ -115,7 +115,7 @@ def benchmark_view(
             (a for a in blend_adapters if preferred <= a.features), blend_adapters[0]
         )
         wgpu.preconfigure_default_device(
-            "swiftvis-performance", adapter=adapter, preferred_features=preferred
+            "stuccoer-performance", adapter=adapter, preferred_features=preferred
         )
     else:
         print("SPH benchmarks skipped (adapter lacks float32-blendable).")
@@ -223,7 +223,7 @@ def main() -> None:
     if find_spec("PySide6") is None:
         print("Cube scatter benchmarks skipped (PySide6 is unavailable).")
     else:
-        from swiftvis.scatter import scatter_data
+        from stuccoer.scatter import scatter_data
 
         gas = getattr(source, "gas")
         for half_width in (5.0, 500.0):

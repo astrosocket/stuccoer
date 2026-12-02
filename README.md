@@ -1,4 +1,4 @@
-# swiftvis
+# stuccoer
 
 Interactive particle visualization alongside `swiftsimio`, with optional
 SWIFTGalaxy inputs.
@@ -14,7 +14,7 @@ python -m pip install '.[flamingo]'
 ```python
 import swiftsimio
 import wgpu
-from swiftvis import visualize
+from stuccoer import visualize
 
 wgpu.preconfigure_default_device(
     "my-application",
@@ -53,7 +53,7 @@ Space/Shift moves vertically, and the wheel changes movement speed.
 Automatic movement speed scales with the physical size of the active Halo/Cell
 selection, retaining your wheel adjustment when switching. For a fixed speed in
 physical kpc/s, use `visualize(data, movement_speed=1000)` or
-`swiftvis --halo-index 100000 --movement-speed 1000`.
+`stuccoer --halo-index 100000 --movement-speed 1000`.
 `view.set_movement_speed(None)` restores automatic speed. Click/drag
 to place or edit cubes; Alt-drag changes depth, Delete removes the active cube.
 The sole native interface is the prototype's `ui_v2`: a full-width canvas, floating
@@ -151,12 +151,12 @@ retain FP32 precision and the same numerical behavior.
 ## Standalone CLI
 
 ```sh
-swiftvis --snapshot-file snapshot.hdf5
-swiftvis --halo-index 100000
-swiftvis --halo-index 100000 --all-cells
-swiftvis --halo-index 100000 --snapshot 77 --simulation L1_m9 --model Jet
-python -m swiftvis --halo-index 100000 --color-by masses --projection sum
-swiftvis --snapshot-file snapshot.hdf5 --particle-type stars
+stuccoer --snapshot-file snapshot.hdf5
+stuccoer --halo-index 100000
+stuccoer --halo-index 100000 --all-cells
+stuccoer --halo-index 100000 --snapshot 77 --simulation L1_m9 --model Jet
+python -m stuccoer --halo-index 100000 --color-by masses --projection sum
+stuccoer --snapshot-file snapshot.hdf5 --particle-type stars
 ```
 
 `--halo-index` is a zero-based SOAP row. The default is L1_m9, snapshot 77.
@@ -189,7 +189,7 @@ implements camera controls; `cube.py` and `scatter.py` implement selection tools
 Gas mode changes and point-layer construction live directly in `viewer.py`.
 `ui.py` contains the native window, its actions and integrated histogram;
 `ui_actions.py` contains the background-read worker shared with the scatter plot.
-Qt modules are imported only for a native window. `swiftvis/cli/` contains the
+Qt modules are imported only for a native window. `stuccoer/cli/` contains the
 standalone application, including remote data loading and GPU configuration.
 
 ```sh

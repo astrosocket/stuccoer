@@ -1,4 +1,4 @@
-"""Run the standalone loader/CLI with ``python -m swiftvis``."""
+"""Run the standalone loader/CLI with ``python -m stuccoer``."""
 
 from __future__ import annotations
 

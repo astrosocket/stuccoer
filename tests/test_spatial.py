@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from swiftvis.spatial import PARTICLE_BLOCK_SIZE, ParticleBlocks, spatial_order
+from stuccoer.spatial import PARTICLE_BLOCK_SIZE, ParticleBlocks, spatial_order
 
 
 def test_spatial_order_groups_separated_particles_stably() -> None:

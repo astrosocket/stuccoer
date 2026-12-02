@@ -11,9 +11,9 @@ import wgpu
 from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import SWIFTDataset, cosmo_array
 
-from swiftvis import visualize
-from swiftvis.data import render_arrays
-from swiftvis.point_density import NUMBER_DENSITY, PointDensity
+from stuccoer import visualize
+from stuccoer.data import render_arrays
+from stuccoer.point_density import NUMBER_DENSITY, PointDensity
 from tests.render_data import wait_for_window
 
 
@@ -101,7 +101,7 @@ import numpy as np
 from types import SimpleNamespace
 from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import cosmo_array
-from swiftvis import visualize
+from stuccoer import visualize
 
 gas = SimpleNamespace(coordinates=cosmo_array(
     [[-0.5, 0, 0], [0.5, 0, 0]], "kpc",

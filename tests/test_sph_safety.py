@@ -8,16 +8,16 @@ import numpy as np
 import pygfx as gfx
 import pytest
 
-from swiftvis.data import render_arrays
-from swiftvis.gpu import (
+from stuccoer.data import render_arrays
+from stuccoer.gpu import (
     SPH_COMPUTE_FEATURE,
     GPUProjection,
     GPUSplats,
     HybridSplatPipelines,
 )
-from swiftvis.spatial import ParticleBlocks
-from swiftvis.sph_quality import AdaptiveSphRadius, FrameTimeRamp, SphRampSettings
-from swiftvis.viewer import ParticleView
+from stuccoer.spatial import ParticleBlocks
+from stuccoer.sph_quality import AdaptiveSphRadius, FrameTimeRamp, SphRampSettings
+from stuccoer.viewer import ParticleView
 from tests.render_data import sph_data
 
 

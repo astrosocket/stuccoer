@@ -9,8 +9,8 @@ import numpy as np
 import pygfx as gfx
 import pytest
 
-from swiftvis import controls
-from swiftvis.viewer import ParticleView
+from stuccoer import controls
+from stuccoer.viewer import ParticleView
 from tests.render_data import point_data
 
 

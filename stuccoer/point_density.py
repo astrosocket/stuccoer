@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
 
     from .ui import MappingHistogram, OverlayWindow
 

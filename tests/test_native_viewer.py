@@ -6,9 +6,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from swiftvis import visualize
-from swiftvis.point_density import DENSITY_UNITS, NUMBER_DENSITY
-from swiftvis.sph_quality import AdaptiveSphRadius, SphRampSettings
+from stuccoer import visualize
+from stuccoer.point_density import DENSITY_UNITS, NUMBER_DENSITY
+from stuccoer.sph_quality import AdaptiveSphRadius, SphRampSettings
 from tests.render_data import point_data, sph_data, wait_for_window
 
 pytestmark = pytest.mark.usefixtures("sph_device", "headless_qt")
@@ -30,7 +30,7 @@ def test_native_debug_overlay(monkeypatch: pytest.MonkeyPatch, debug: bool) -> N
     from PySide6.QtTest import QTest
 
     now = 0.0
-    monkeypatch.setattr("swiftvis.viewer.perf_counter", lambda: now)
+    monkeypatch.setattr("stuccoer.viewer.perf_counter", lambda: now)
     view = visualize(
         sph_data(positions=[[-1, 0, 0], [2, 0, 0]]),
         start_loop=False,
@@ -200,7 +200,7 @@ def test_native_sph_updates_idle_limits_and_keeps_radius_on_input(
         now += 0.08
         return now
 
-    monkeypatch.setattr("swiftvis.viewer.perf_counter", frame_start)
+    monkeypatch.setattr("stuccoer.viewer.perf_counter", frame_start)
     data = sph_data(positions=[[-1, 0, 0], [2, 0, 0]])
     view = visualize(
         data,
@@ -329,7 +329,7 @@ def test_native_sph_refines_when_idle_and_restores_exact_cutoff_on_motion(
         now += 0.08
         return now
 
-    monkeypatch.setattr("swiftvis.viewer.perf_counter", frame_start)
+    monkeypatch.setattr("stuccoer.viewer.perf_counter", frame_start)
     data = sph_data(positions=[[-1, 0, 0], [2, 0, 0]])
     view = visualize(data, start_loop=False, grid=False, render_scale=0.2)
     window = view.window
@@ -395,9 +395,9 @@ def test_native_sph_restores_pre_idle_radius_then_backs_off(
             now += 0.02
         return now
 
-    monkeypatch.setattr("swiftvis.viewer.perf_counter", frame_start)
+    monkeypatch.setattr("stuccoer.viewer.perf_counter", frame_start)
     monkeypatch.setattr(
-        "swiftvis.gpu.AdaptiveSphRadius",
+        "stuccoer.gpu.AdaptiveSphRadius",
         partial(AdaptiveSphRadius, legacy_idle_refinement=True),
     )
     data = sph_data(positions=[[-1, 0, 0], [2, 0, 0]])
@@ -454,9 +454,9 @@ def test_native_idle_sph_holds_its_radius_after_a_slow_refinement(
         Fixture supplying a deterministic frame clock.
     """
     clock = Mock(return_value=0.0)
-    monkeypatch.setattr("swiftvis.viewer.perf_counter", clock)
+    monkeypatch.setattr("stuccoer.viewer.perf_counter", clock)
     monkeypatch.setattr(
-        "swiftvis.gpu.AdaptiveSphRadius",
+        "stuccoer.gpu.AdaptiveSphRadius",
         partial(AdaptiveSphRadius, legacy_idle_refinement=True),
     )
     data = sph_data(positions=[[-1, 0, 0], [2, 0, 0]])

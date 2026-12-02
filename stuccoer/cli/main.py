@@ -8,14 +8,14 @@ if TYPE_CHECKING:
     import numpy as np
 
     from swiftgalaxy import SWIFTGalaxy
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
 
 import argparse
 from contextlib import ExitStack
 from copy import copy
 from math import isfinite
 
-from swiftvis.sph_quality import DEFAULT_SPH_RAMP, SphRampSettings
+from stuccoer.sph_quality import DEFAULT_SPH_RAMP, SphRampSettings
 
 DEFAULT_SIMULATION = "L1_m9"
 FIDUCIAL_SIMULATIONS = ("L1_m8", "L1_m9", "L1_m10", "L2p8_m9")
@@ -92,7 +92,7 @@ def parser() -> argparse.ArgumentParser:
         Parser containing the supported data and rendering options.
     """
     result = argparse.ArgumentParser(
-        prog="swiftvis",
+        prog="stuccoer",
         description="Visualize a local SWIFT snapshot or a bound FLAMINGO halo",
     )
     source = result.add_mutually_exclusive_group(required=True)
@@ -324,14 +324,14 @@ def main(argv: list[str] | None = None) -> ParticleView:
     except ValueError as exc:
         cli.error(str(exc))
     if args.sph_near_radius is not None:
-        from swiftvis.viewer import validate_sph_near_radius
+        from stuccoer.viewer import validate_sph_near_radius
 
         try:
             validate_sph_near_radius(args.sph_near_radius)
         except ValueError as exc:
             cli.error(str(exc))
     import swiftsimio
-    from swiftvis import visualize
+    from stuccoer import visualize
 
     with ExitStack() as stack:
         if args.snapshot_file:
@@ -346,13 +346,13 @@ def main(argv: list[str] | None = None) -> ParticleView:
         if args.particle_type == "gas":
             import wgpu
 
-            from swiftvis.gpu import SPH_COMPUTE_FEATURE
+            from stuccoer.gpu import SPH_COMPUTE_FEATURE
 
             features = {"float32-blendable"}
             if not args.fallback_render_mode:
                 features.add(SPH_COMPUTE_FEATURE)
             wgpu.preconfigure_default_device(
-                "swiftvis-cli", preferred_features=features
+                "stuccoer-cli", preferred_features=features
             )
         return visualize(
             data,

@@ -1,4 +1,4 @@
-"""Native overlay controls for the swiftvis rendering canvas."""
+"""Native overlay controls for the stuccoer rendering canvas."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from math import sqrt
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 if TYPE_CHECKING:
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
 
     from .scatter import CubeScatter
 
@@ -1245,7 +1245,7 @@ class OverlayWindow(QtWidgets.QWidget):
         self._task = None
         self._closing = False
         self.scatter_widget: CubeScatter | None = None
-        self.setWindowTitle("swiftvis · Particle viewer")
+        self.setWindowTitle("stuccoer · Particle viewer")
         self.resize(1250, 850)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2151,10 +2151,10 @@ class OverlayWindow(QtWidgets.QWidget):
             self.gas_dots.setEnabled(view.supports_sph)
             group = view.particle_type.replace("_", " ").title()
             if view.density_mode:
-                self.setWindowTitle("swiftvis · Particle viewer")
+                self.setWindowTitle("stuccoer · Particle viewer")
                 subtitle = f"{group} · Number density"
             else:
-                self.setWindowTitle("swiftvis · GPU SPH projection")
+                self.setWindowTitle("stuccoer · GPU SPH projection")
                 subtitle = f"{group} · GPU SPH · {view.projection}"
             if view.r200_radius is not None:
                 subtitle += f"\nR200crit · {view.r200_radius:.4g} kpc"

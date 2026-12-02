@@ -1,6 +1,6 @@
 """Interactive visualization of caller-owned SWIFT particle data.
 
-Importing swiftvis does not initialize a GPU, import Qt, or open data files.
+Importing stuccoer does not initialize a GPU, import Qt, or open data files.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
 
 __version__ = "0.1.0"
 __all__ = ["visualize"]

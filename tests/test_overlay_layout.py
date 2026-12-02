@@ -8,7 +8,7 @@ def test_overlay_controls_fit_after_fullscreen_transitions() -> None:
     """Keep a custom render scale and the navigation help fully visible."""
     from PySide6 import QtGui, QtWidgets
 
-    from swiftvis.ui import DEBUG_LABEL_WIDTH, OverlayWindow
+    from stuccoer.ui import DEBUG_LABEL_WIDTH, OverlayWindow
 
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     assert isinstance(application, QtWidgets.QApplication)
@@ -77,7 +77,7 @@ def test_compact_point_layer_controls() -> None:
     """Pack the buttons closely and keep the expanded controls within each row."""
     from PySide6 import QtCore, QtGui, QtWidgets
 
-    from swiftvis.ui import OverlayWindow, PointSizeControl
+    from stuccoer.ui import OverlayWindow, PointSizeControl
 
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     assert isinstance(application, QtWidgets.QApplication)

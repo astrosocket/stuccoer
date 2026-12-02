@@ -12,9 +12,9 @@ import wgpu
 from swiftsimio import SWIFTDataset
 
 from benchmarks.performance import dataset
-from swiftvis import visualize
-from swiftvis.gpu import SPH_COMPUTE_FEATURE
-from swiftvis.viewer import validate_sph_near_radius
+from stuccoer import visualize
+from stuccoer.gpu import SPH_COMPUTE_FEATURE
+from stuccoer.viewer import validate_sph_near_radius
 
 
 def main() -> None:
@@ -72,7 +72,7 @@ def main() -> None:
             blend_adapters[0],
         )
         wgpu.preconfigure_default_device(
-            "swiftvis-movement", adapter=adapter, preferred_features=preferred
+            "stuccoer-movement", adapter=adapter, preferred_features=preferred
         )
     else:
         source = cast(

@@ -6,7 +6,7 @@ import numpy as np
 import pygfx as gfx
 import pytest
 
-from swiftvis.viewer import ParticleView
+from stuccoer.viewer import ParticleView
 from tests.render_data import draw_frame, point_data
 
 

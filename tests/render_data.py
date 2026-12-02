@@ -11,8 +11,8 @@ from numpy.typing import ArrayLike
 from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import SWIFTDataset, cosmo_array
 
-from swiftvis.point_density import PointDensity
-from swiftvis.viewer import ParticleView
+from stuccoer.point_density import PointDensity
+from stuccoer.viewer import ParticleView
 
 
 def physical_array(values: ArrayLike, unit: str) -> cosmo_array:

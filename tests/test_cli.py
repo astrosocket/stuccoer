@@ -6,18 +6,18 @@ from unittest.mock import Mock
 
 import pytest
 
-from swiftvis.cli import main
+from stuccoer.cli import main
 
 
 def test_module_runs_cli() -> None:
     """Check that Python can start the CLI and parse its help option."""
     result = subprocess.run(
-        [sys.executable, "-m", "swiftvis", "--help"],
+        [sys.executable, "-m", "stuccoer", "--help"],
         capture_output=True,
         check=True,
         text=True,
     )
-    assert result.stdout.startswith("usage: swiftvis ")
+    assert result.stdout.startswith("usage: stuccoer ")
     assert "--snapshot-file" in result.stdout
     assert "--halo-index" in result.stdout
     assert "--max-smoothing-length KPC" in result.stdout
@@ -61,7 +61,7 @@ def test_local_cli_passes_loaded_data_to_viewer(
     """
     import swiftsimio
 
-    import swiftvis
+    import stuccoer
 
     source = object()
     load = Mock(return_value=source)
@@ -69,7 +69,7 @@ def test_local_cli_passes_loaded_data_to_viewer(
     launch = Mock()
     monkeypatch.setattr(swiftsimio, "load", load)
     monkeypatch.setattr(main, "load_flamingo", remote)
-    monkeypatch.setattr(swiftvis, "visualize", launch)
+    monkeypatch.setattr(stuccoer, "visualize", launch)
     main.main(
         [
             "--snapshot-file",
@@ -126,14 +126,14 @@ def test_cli_passes_sph_options(
     import swiftsimio
     import wgpu
 
-    import swiftvis
-    from swiftvis.sph_quality import SphRampSettings
+    import stuccoer
+    from stuccoer.sph_quality import SphRampSettings
 
     launch = Mock()
     configure = Mock()
     monkeypatch.setattr(swiftsimio, "load", Mock())
     monkeypatch.setattr(wgpu, "preconfigure_default_device", configure)
-    monkeypatch.setattr(swiftvis, "visualize", launch)
+    monkeypatch.setattr(stuccoer, "visualize", launch)
     args = [
         "--snapshot-file",
         "local.hdf5",
@@ -161,7 +161,7 @@ def test_cli_passes_sph_options(
         target_fps=40, ramp_up=0.02, ramp_down=4
     )
     assert launch.call_args.kwargs["fallback_render_mode"] == fallback_render_mode
-    configure.assert_called_once_with("swiftvis-cli", preferred_features=features)
+    configure.assert_called_once_with("stuccoer-cli", preferred_features=features)
 
 
 @pytest.mark.parametrize(
@@ -214,12 +214,12 @@ def test_cli_validates_before_loading(
 
 
 def test_import_leaves_graphics_and_data_backends_unloaded() -> None:
-    """Import swiftvis in a process without initializing viewer dependencies."""
+    """Import stuccoer in a process without initializing viewer dependencies."""
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys, swiftvis; "
+            "import sys, stuccoer; "
             "assert not {'pygfx', 'wgpu', 'PySide6', 'hdfstream', "
             "'swiftgalaxy', 'swiftsimio'}.intersection(sys.modules)",
         ],

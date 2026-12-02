@@ -9,9 +9,9 @@ import wgpu
 from rendercanvas.offscreen import RenderCanvas
 from swiftsimio import SWIFTDataset
 
-from swiftvis import visualize
-from swiftvis.gpu import SPH_COMPUTE_FEATURE
-from swiftvis.viewer import ParticleView
+from stuccoer import visualize
+from stuccoer.gpu import SPH_COMPUTE_FEATURE
+from stuccoer.viewer import ParticleView
 
 
 @pytest.fixture(scope="session")
@@ -32,7 +32,7 @@ def gpu_device() -> wgpu.GPUDevice:
         adapters[0],
     )
     wgpu.preconfigure_default_device(
-        "swiftvis-tests",
+        "stuccoer-tests",
         adapter=adapter,
         preferred_features={"float32-blendable", SPH_COMPUTE_FEATURE},
     )

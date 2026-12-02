@@ -11,9 +11,9 @@ import pytest
 from matplotlib import colormaps
 from swiftsimio import SWIFTDataset
 
-from swiftvis.point_density import DENSITY_UNITS, NUMBER_DENSITY
-from swiftvis.spatial import PARTICLE_BLOCK_SIZE
-from swiftvis.viewer import ParticleView
+from stuccoer.point_density import DENSITY_UNITS, NUMBER_DENSITY
+from stuccoer.spatial import PARTICLE_BLOCK_SIZE
+from stuccoer.viewer import ParticleView
 from tests.render_data import (
     draw_frame,
     physical_array,

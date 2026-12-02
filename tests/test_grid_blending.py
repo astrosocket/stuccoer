@@ -4,8 +4,8 @@ from collections.abc import Callable
 
 import numpy as np
 
-from swiftvis import visualize
-from swiftvis.viewer import GridBlendMode, ParticleView
+from stuccoer import visualize
+from stuccoer.viewer import GridBlendMode, ParticleView
 from tests.render_data import draw_frame, point_data, read_counts
 
 

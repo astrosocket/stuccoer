@@ -1,1 +1,1 @@
-"""Regression tests for SWIFTvis."""
+"""Regression tests for stuccoer."""

@@ -17,9 +17,9 @@ import swiftsimio.reader
 from swiftsimio import cosmo_array
 from swiftsimio.metadata.writer.unit_systems import cosmo_units
 
-from swiftvis.cli import main
-from swiftvis.data import render_arrays
-from swiftvis.viewer import ParticleView
+from stuccoer.cli import main
+from stuccoer.data import render_arrays
+from stuccoer.viewer import ParticleView
 from tests.render_data import draw_frame
 
 

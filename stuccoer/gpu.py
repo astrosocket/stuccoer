@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar, cast
 from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:
-    from swiftvis.viewer import ParticleView
+    from stuccoer.viewer import ParticleView
     from .point_density import DensityState
     from .ui import OverlayWindow
 
