@@ -18,6 +18,7 @@ from swiftsimio import SWIFTDataset, cosmo_array
 from swiftvis import visualize
 from swiftvis.data import render_arrays
 from swiftvis.gpu import SPH_COMPUTE_FEATURE
+from swiftvis.spatial import spatial_order
 from swiftvis.viewer import ParticleView
 
 
@@ -85,7 +86,9 @@ def dataset(count: int, seed: int) -> SWIFTDataset:
     )
 
 
-def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
+def benchmark_view(
+    source: SWIFTDataset, repeats: int, *, fallback_render_mode: bool = False
+) -> None:
     """
     Time startup, controls and complete moving-camera frames on a WebGPU adapter.
 
@@ -95,16 +98,24 @@ def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
         Synthetic particle source.
     repeats : int
         Number of measured samples per operation.
+    fallback_render_mode : bool
+        Force the raster-only SPH renderer.
     """
     adapters = wgpu.gpu.enumerate_adapters_sync()
     if not adapters:
         print("GPU benchmarks skipped (no WebGPU adapter).")
         return
-    sph = any("float32-blendable" in adapter.features for adapter in adapters)
+    blend_adapters = [a for a in adapters if "float32-blendable" in a.features]
+    sph = bool(blend_adapters)
     if sph:
+        preferred = {"float32-blendable"}
+        if not fallback_render_mode:
+            preferred.add(SPH_COMPUTE_FEATURE)
+        adapter = next(
+            (a for a in blend_adapters if preferred <= a.features), blend_adapters[0]
+        )
         wgpu.preconfigure_default_device(
-            "swiftvis-performance",
-            preferred_features={"float32-blendable", SPH_COMPUTE_FEATURE},
+            "swiftvis-performance", adapter=adapter, preferred_features=preferred
         )
     else:
         print("SPH benchmarks skipped (adapter lacks float32-blendable).")
@@ -114,7 +125,12 @@ def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
                 gas=SimpleNamespace(coordinates=getattr(source, "gas").coordinates)
             ),
         )
-    kwargs = dict(start_loop=False, grid=False, render_scale=1.0)
+    kwargs = dict(
+        start_loop=False,
+        grid=False,
+        render_scale=1.0,
+        fallback_render_mode=fallback_render_mode,
+    )
 
     def open_view() -> tuple[ParticleView, RenderCanvas]:
         """
@@ -135,7 +151,10 @@ def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
 
     measure("Viewer creation (warm device)", create_view, repeats)
     view, canvas = open_view()
-    print(f"GPU: {view.renderer.device.adapter.info['device']}", flush=True)
+    mode = "points"
+    if view.splats is not None:
+        mode = "hybrid SPH" if view.splats.use_compute else "raster SPH"
+    print(f"GPU: {view.renderer.device.adapter.info['device']} ({mode})", flush=True)
     try:
         canvas.draw()
 
@@ -148,6 +167,15 @@ def benchmark_view(source: SWIFTDataset, repeats: int) -> None:
             for label, bounds in (("fixed", (1.0, 100.0)), ("auto", None)):
                 view.set_colors(color_limits=bounds)
                 measure(f"SPH frame, {label} limits", move_and_draw, repeats)
+
+            position = view.camera.local.position.copy()
+            view.camera.local.position = (
+                position + view.selection["extent"] * view.camera.world.matrix[:3, 2]
+            )
+            view.set_colors(color_limits=(1.0, 100.0))
+            measure("Distant SPH frame, fixed limits", move_and_draw, repeats)
+            view.camera.local.position = position
+            view.set_colors(color_limits=None)
 
             def recolor() -> None:
                 """Alternate the current scalar field's colormap."""
@@ -179,6 +207,7 @@ def main() -> None:
     parser.add_argument("--particles", type=int, default=1_000_000)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--fallback-render-mode", action="store_true")
     args = parser.parse_args()
     if min(args.particles, args.repeats) < 1:
         parser.error("particle count and repeats must be positive")
@@ -189,12 +218,13 @@ def main() -> None:
         lambda: render_arrays(source, "gas", 3.794734),
         args.repeats,
     )
+    positions, _ = render_arrays(source, "gas", 3.794734)
+    measure("Morton particle ordering", lambda: spatial_order(positions), args.repeats)
     if find_spec("PySide6") is None:
         print("Cube scatter benchmarks skipped (PySide6 is unavailable).")
     else:
         from swiftvis.scatter import scatter_data
 
-        positions, _ = render_arrays(source, "gas", 3.794734)
         gas = getattr(source, "gas")
         for half_width in (5.0, 500.0):
             bounds = np.full(3, -half_width), np.full(3, half_width)
@@ -206,7 +236,9 @@ def main() -> None:
                 args.repeats,
             )
     if not args.cpu_only:
-        benchmark_view(source, args.repeats)
+        benchmark_view(
+            source, args.repeats, fallback_render_mode=args.fallback_render_mode
+        )
 
 
 if __name__ == "__main__":

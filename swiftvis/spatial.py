@@ -41,7 +41,10 @@ def spatial_order(positions: np.ndarray) -> np.ndarray:
         coordinate = (coordinate | (coordinate << 4)) & 0x030C30C3
         coordinate = (coordinate | (coordinate << 2)) & 0x09249249
         keys |= coordinate << axis
-    return np.argsort(keys, kind="stable")
+    # Sort by bytes, most significant last. NumPy can use stable radix
+    # sorting for each byte, and ties retain the original particle order.
+    digits = keys.astype("<u4", copy=False).view(np.uint8).reshape(-1, 4)
+    return np.lexsort(digits.T)
 
 
 @dataclass
@@ -198,3 +201,42 @@ class ParticleBlocks:
         starts = edges[::2] * self.block_size
         stops = np.minimum(edges[1::2] * self.block_size, self.count)
         return [(int(start), int(stop - start)) for start, stop in zip(starts, stops)]
+
+    def reaches_pixel_diameter(
+        self, depth_row: np.ndarray, projection: np.ndarray, diameter: float
+    ) -> np.ndarray:
+        """
+        Find blocks that can contain kernels above the raster size threshold.
+
+        Parameters
+        ----------
+        depth_row : np.ndarray
+            FP32 coefficients for clip W, including the constant term.
+        projection : np.ndarray
+            FP32 horizontal and vertical projection scales and viewport sizes.
+        diameter : float
+            Minimum projected kernel diameter, in pixels.
+
+        Returns
+        -------
+        np.ndarray
+            Conservative mask of blocks that may contribute rasterized kernels.
+        """
+        normal = depth_row[:3].astype(np.float64)
+        offset = float(depth_row[3])
+        depth = (
+            self.lower @ np.maximum(normal, 0)
+            + self.upper @ np.minimum(normal, 0)
+            + offset
+        )
+        extent = np.maximum(np.abs(self.lower), np.abs(self.upper))
+        magnitude = extent @ np.abs(normal) + abs(offset)
+        epsilon = 16 * np.finfo(np.float32).eps
+        threshold = (depth - epsilon * magnitude) * (diameter * (1 - epsilon))
+        # Match the shader's FP32 multiplication order, including overflow.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            radius = self.support[:, None] * np.abs(projection[:2])
+            projected = radius * projection[2:]
+        return (threshold <= np.finfo(np.float32).tiny) | ~np.all(
+            projected < threshold[:, None], axis=1
+        )

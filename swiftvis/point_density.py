@@ -187,7 +187,7 @@ class PointDensity(GPUProjection[DensityState]):
         self.particle_count = len(positions)
         reordered = self.particle_count > PARTICLE_BLOCK_SIZE
         if reordered:
-            positions = positions[spatial_order(positions)]
+            positions = np.take(positions, spatial_order(positions), axis=0)
         self.block_bounds = ParticleBlocks.from_positions(
             positions, block_size=PARTICLE_BLOCK_SIZE
         )

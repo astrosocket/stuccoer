@@ -61,3 +61,21 @@ def test_visible_ranges_coalesce_and_keep_partial_block_count() -> None:
 
     assert blocks.ranges(np.array([True, True, False, True, True])) == [(0, 4), (6, 3)]
     assert blocks.ranges(np.zeros(5, dtype=bool)) == []
+
+
+def test_raster_diameter_culling_keeps_threshold_and_near_crossings() -> None:
+    """Skip only blocks with no kernel reaching the threshold on either axis."""
+    positions = np.array(
+        [[0, 0, 20], [0, 0, 30], [0, 0, 10], [0, 0, 11], [0, 0, -1], [0, 0, 1]],
+        dtype=np.float32,
+    )
+    blocks = ParticleBlocks.from_positions(
+        positions, np.ones(len(positions), dtype=np.float32), block_size=2
+    )
+    depth_row = np.array([0, 0, 1, 0], dtype=np.float32)
+    projection = np.array([1, 1, 20, 40], dtype=np.float32)
+
+    np.testing.assert_array_equal(
+        blocks.reaches_pixel_diameter(depth_row, projection, 4.0),
+        [False, True, True],
+    )

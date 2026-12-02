@@ -34,17 +34,25 @@ def cube_indices(
         Indices of particles within the inclusive bounds.
     """
     lower, upper = bounds
+    if (
+        positions.dtype == np.float32
+        and getattr(lower, "dtype", None) == getattr(upper, "dtype", None) == np.float64
+    ):
+        # Keep comparisons in FP32 without admitting coordinates outside the
+        # original bounds. Round each inclusive limit toward the box interior.
+        with np.errstate(over="ignore", under="ignore"):
+            lo, hi = lower.astype(np.float32), upper.astype(np.float32)
+            np.nextafter(lo, np.float32(np.inf), out=lo, where=lo < lower)
+            np.nextafter(hi, np.float32(-np.inf), out=hi, where=hi > upper)
+        lower, upper = lo, hi
     axis = positions[:, 0]
     inside = (axis >= lower[0]) & (axis <= upper[0])
     if np.count_nonzero(inside) < len(positions) // 4:
         # Small cubes can reject most rows before looking at the other axes.
         candidates = np.flatnonzero(inside)
-        yz = positions[candidates, 1:]
+        y, z = positions[candidates, 1], positions[candidates, 2]
         return candidates[
-            (yz[:, 0] >= lower[1])
-            & (yz[:, 0] <= upper[1])
-            & (yz[:, 1] >= lower[2])
-            & (yz[:, 1] <= upper[2])
+            (y >= lower[1]) & (y <= upper[1]) & (z >= lower[2]) & (z <= upper[2])
         ]
     for i in (1, 2):
         axis = positions[:, i]

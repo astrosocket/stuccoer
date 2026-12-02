@@ -839,8 +839,7 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         if update_range:
             self.statistics_dirty = True
         copy_statistics = (
-            window is not None
-            and not hold_automatic
+            not hold_automatic
             and read_statistics
             and self.statistics_dirty
             and not self.statistics_pending
@@ -895,15 +894,15 @@ class GPUProjection(ABC, Generic[ProjectionView]):
                 )
                 self.encode_deposition(encoder)
             if update_range:
+                compute = encoder.begin_compute_pass()
+                compute.set_bind_group(0, self.range_bind)
                 for i, pipeline in enumerate(self.pipelines.ranges):
-                    compute = encoder.begin_compute_pass()
                     compute.set_pipeline(pipeline)
-                    compute.set_bind_group(0, self.range_bind)
                     compute.dispatch_workgroups(
                         (size[0] + 15) // 16 if i < 2 else 1,
                         (size[1] + 15) // 16 if i < 2 else 1,
                     )
-                    compute.end()
+                compute.end()
                 self._range_scale = logarithmic
             if update_mapping:
                 render = self.begin_draw_pass(encoder, self.output_view)
@@ -928,14 +927,18 @@ class GPUProjection(ABC, Generic[ProjectionView]):
         self.dirty = False
         self._camera_key = camera_key
         if copy_statistics:
-            assert window is not None and self.statistics_buffer is not None
-            self.map_statistics(window, self.statistics_buffer)
-        elif read_statistics and self.statistics_dirty and window is None:
-            # Explicit offscreen draws expose their statistics immediately.
-            self.apply_statistics(
-                self.device.queue.read_buffer(self.distribution), automatic
-            )
-            self.statistics_dirty = False
+            buffer = self.statistics_buffer
+            assert buffer is not None
+            if window is not None:
+                self.map_statistics(window, buffer)
+            else:
+                # Explicit offscreen draws expose their statistics immediately.
+                buffer.map_async("READ_NOSYNC").sync_wait()
+                try:
+                    self.apply_statistics(buffer.read_mapped(), automatic)
+                finally:
+                    buffer.unmap()
+                self.statistics_dirty = False
         elif (
             resolve_automatic
             and not hold_automatic
@@ -1205,8 +1208,8 @@ class GPUSplats(GPUProjection["ParticleView"]):
             self.particle_order = None
             if self.particle_count > PARTICLE_BLOCK_SIZE:
                 self.particle_order = spatial_order(xyz)
-                xyz = xyz[self.particle_order]
-                ordered_sizes = sizes[self.particle_order]
+                xyz = np.take(xyz, self.particle_order, axis=0)
+                ordered_sizes = np.take(sizes, self.particle_order)
             positions = np.empty((len(values), 4), dtype=np.float32)
             positions[:, :3] = xyz
             np.multiply(ordered_sizes, 0.5, out=positions[:, 3])
@@ -1239,7 +1242,7 @@ class GPUSplats(GPUProjection["ParticleView"]):
         np.divide(values, self.value_scale, out=weights, where=valid)
         np.multiply(weights, coefficients[:, 1], out=coefficients[:, 0])
         if self.particle_order is not None:
-            coefficients = coefficients[self.particle_order]
+            coefficients = np.take(coefficients, self.particle_order, axis=0)
         self.coefficient_buffer = self.device.create_buffer_with_data(
             data=coefficients, usage=wgpu.BufferUsage.STORAGE
         )
@@ -1502,6 +1505,8 @@ class GPUSplats(GPUProjection["ParticleView"]):
             self.cutoff[:3] = self.view.camera.world.position
             self.cutoff[3] = min(radius * radius, np.finfo(np.float32).max)
         params[28:32] = self.cutoff
+        self.depth_row = params[3:16:4]
+        self.kernel_projection = params[16:20]
 
     def kernel_ranges(self) -> list[tuple[int, int]]:
         """
@@ -1513,18 +1518,24 @@ class GPUSplats(GPUProjection["ParticleView"]):
             First instance and number of particles in each quad draw.
         """
         radius_squared = float(self.cutoff[3])
-        if radius_squared < 0:
-            return self.block_bounds.ranges(self.visible_blocks)
         if radius_squared == 0 or not self.visible_blocks.any():
             return []
+
+        blocks = self.block_bounds
+        wide = blocks.reaches_pixel_diameter(
+            self.depth_row, self.kernel_projection, 4.0 if self.use_compute else 1.0
+        )
+        visible = self.visible_blocks & wide
+        if radius_squared < 0 or not visible.any():
+            return blocks.ranges(visible)
 
         camera = self.cutoff[:3].astype(np.float64)
         # Account for FP32 rounding of shader subtraction, dot product and radius.
         limit = radius_squared * (1 + 8 * float(np.finfo(np.float32).eps))
-        lower, upper = self.block_bounds.lower, self.block_bounds.upper
+        lower, upper = blocks.lower, blocks.upper
         nearest = np.maximum(np.maximum(lower - camera, camera - upper), 0)
         near_blocks = np.einsum("ij,ij->i", nearest, nearest) <= limit
-        return self.block_bounds.ranges(self.visible_blocks & near_blocks)
+        return blocks.ranges(visible & near_blocks)
 
     def draw_kernels(
         self, render: wgpu.GPURenderPassEncoder, pipeline: wgpu.GPURenderPipeline

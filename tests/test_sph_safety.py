@@ -647,7 +647,11 @@ def test_kernel_ranges_intersect_visible_blocks_with_near_sphere() -> None:
     splats = Mock()
     splats.particle_count = len(positions)
     splats.cutoff = np.array([0, 0, 0, 9], dtype=np.float32)
-    splats.block_bounds = ParticleBlocks.from_positions(positions, block_size=2)
+    splats.block_bounds = ParticleBlocks.from_positions(
+        positions, np.ones(len(positions), dtype=np.float32), block_size=2
+    )
+    splats.depth_row = np.array([0, 0, 0, 1], dtype=np.float32)
+    splats.kernel_projection = np.array([1, 1, 128, 96], dtype=np.float32)
     splats.visible_blocks = np.ones(4, dtype=bool)
     splats.view.selection = {
         "lower": positions.min(axis=0),

@@ -39,3 +39,14 @@ def test_scatter_sampling_preserves_counts_and_full_limits() -> None:
     assert len(result["x"]) == 50_000
     assert result["limits"] == ((0.0, count - 1), (0.0, count - 1))
     np.testing.assert_array_equal(result["x"], result["y"])
+
+
+def test_cube_membership_preserves_bounds_between_float32_coordinates() -> None:
+    """Do not include a coordinate rounded onto a higher-precision cube face."""
+    from swiftvis.scatter import cube_indices
+
+    lower = np.array([1 + 1e-8, -1, -1])
+    upper = np.array([2 - 1e-8, 1, 1])
+    positions = np.array([[1, 0, 0], [1.5, 0, 0], [2, 0, 0]], dtype=np.float32)
+
+    np.testing.assert_array_equal(cube_indices(positions, (lower, upper)), [1])
