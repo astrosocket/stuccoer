@@ -11,6 +11,10 @@ python -m pip install '.[qt]'
 python -m pip install '.[flamingo]'
 ```
 
+To install from this checkout with the `swiftsimio` Git branch `gusteau`, use
+`python -m pip install --upgrade --group gusteau '.[qt]'` with pip 25.1 or later.
+With uv, use `uv sync --extra qt`.
+
 ```python
 import swiftsimio
 import wgpu

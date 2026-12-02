@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Interactive particle visualization alongside swiftsimio and SWIFTGalaxy"
 readme = "README.md"
 requires-python = ">=3.11.1"
-dependencies = ["swiftsimio @ git+https://github.com/swiftsim/swiftsimio.git@gusteau", "numpy>=2.1", "matplotlib>=3.10", "pygfx==0.17.0", "rendercanvas==2.7.2", "wgpu>=0.31,<0.33"]
+dependencies = ["swiftsimio>=12.4", "numpy>=2.1", "matplotlib>=3.10", "pygfx==0.17.0", "rendercanvas==2.7.2", "wgpu>=0.31,<0.33"]
 
 [project.optional-dependencies]
 qt = ["PySide6>=6.8", "uharfbuzz==0.55.0"]
@@ -19,8 +19,14 @@ test = ["pytest", "swiftgalaxy>=3", "hdfstream", "PySide6>=6.8", "uharfbuzz==0.5
 [project.scripts]
 stuccoer = "stuccoer.cli.main:run"
 
+[dependency-groups]
+gusteau = ["swiftsimio @ git+https://github.com/swiftsim/swiftsimio.git@gusteau"]
+
 [tool.setuptools.packages.find]
 include = ["stuccoer", "stuccoer.*"]
+
+[tool.uv]
+default-groups = ["gusteau"]
 
 [tool.ruff]
 line-length = 88
